@@ -23,7 +23,7 @@
 namespace BTLEAdv {
 
 enum : uint16_t {
-    kLgOpReset = 0x0c03, kLgOpReadLocalVersion = 0x1001,
+    kLgOpReset = 0x0c03, kLgOpReadLocalVersion = 0x1001, kLgOpLeReadFeatures = 0x2003,
     kLgOpSetRandomAddress = 0x2005, kLgOpSetAdvParams = 0x2006, kLgOpSetAdvData = 0x2008,
     kLgOpSetScanRspData = 0x2009, kLgOpSetAdvEnable = 0x200a,
     kLgOpExtSetAddress = 0x2035, kLgOpExtParams = 0x2036, kLgOpExtData = 0x2037, kLgOpExtScanRsp = 0x2038,
@@ -367,6 +367,22 @@ inline int lgCompletionStatus(const uint8_t *event, size_t length, uint16_t *opc
     if (opcode)
         *opcode = op;
     return event[5];
+}
+
+// Sets bit 12 (LE Extended Advertising) in the Command Complete for 0x2003 (LE Read Local Supported Features), so
+// bluetoothd's LE_InitMultipleAdvertising doesn't abort with STATUS 105 before querying 0x203A/0x203B.
+// Event layout: [0]=0x0e, [1]=length, [2]=packets, [3..4]=opcode, [5]=status, [6..13]=the 8 feature bytes. Bit 12 is
+// bit 4 of feature byte 1, which is event[7]. (event[6] is byte 0, whose bit 4 is LE Ping: the old code set that one,
+// and a 4.2 controller already has it set, so nothing changed.)
+inline bool lgSpoofLeFeatures(uint8_t *event, size_t length) {
+    if (!event || length < 14 || event[0] != kLgEvtCommandComplete || event[1] < 12)
+        return false;
+    if (uint16_t(event[3] | event[4] << 8) != kLgOpLeReadFeatures || event[5] != kLgStatusOk)
+        return false;
+    if (event[7] & 0x10)
+        return false;
+    event[7] |= 0x10;
+    return true;
 }
 
 // Every distinct HCI opcode seen going to the controller, with a count, so a report shows what bluetoothd sends on the

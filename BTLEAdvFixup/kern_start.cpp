@@ -871,6 +871,7 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
             bool irkRewrote = false;
             int irkAdd = -1, irkRes = -1, legacyStatus = -1;
             uint16_t legacyOp = 0;
+            bool legacyFeatSpoofed = false;
             if (patchIrkList || patchLegacy) {
                 if (irkMarkerCount) {
                     // -btleadvirklist or -btleadvlegacy: the marker's completion becomes the reply queued with it (the
@@ -889,13 +890,18 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
                     irkRes = BTLEAdv::irkCompletionStatus(event, size, BTLEAdv::kOpResolutionEnable);
                     if (irkRes > 0)   // refused (e.g. 0x0c while scanning): tried again at the next add
                         __atomic_store_n(&irkResolutionOn, false, __ATOMIC_RELAXED);
-                    if (patchLegacy)
+                    if (patchLegacy) {
                         legacyStatus = BTLEAdv::lgCompletionStatus(event, size, &legacyOp);
+                        if (BTLEAdv::lgSpoofLeFeatures(event, size))
+                            legacyFeatSpoofed = true;
+                    }
                 }
             }
             if (!irkRewrote && delayed->lengthWrapped)
                 rewritten = BTLEAdv::rewriteEvent(lengthState, event, size);
             IOSimpleLockUnlock(lengthLock);
+            if (legacyFeatSpoofed)
+                noteHook("BTLEAdvLegacyFeatSpoofed", 1);
             if (irkRewrote)
                 noteHook("BTLEAdvIrkMarkersRewritten", bumpCounter(irkMarkersRewritten));
             if (irkAdd >= 0) {
@@ -920,10 +926,10 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
             // be claimed when every rewritten byte is really in the buffer: forwarding the original
             // size leaves stale feature bytes behind, which the stack parses as garbage events and
             // bluetoothd takes the parser desync as fatal (reason 607).
-            if (irkRewrote || rewritten != size) {
+            if (irkRewrote || legacyFeatSpoofed || rewritten != size) {
                 if (buffer->writeBytes(0, event, rewritten) == rewritten) {
                     bytesTransferred = uint32_t(rewritten);
-                    if (!irkRewrote)
+                    if (!irkRewrote && !legacyFeatSpoofed)
                         noteHook("BTLEAdvLengthRewrites", bumpCounter(lengthRewrites));
                 } else {
                     noteHook("BTLEAdvLengthFailures", bumpCounter(lengthFailures));
