@@ -65,7 +65,7 @@ static StandardUSB::DeviceRequest legacyRequest {};
 static bool legacyHaveRequest {};
 static thread_call_t legacyRotateCall {};
 static uint32_t legacySends {}, legacyFailures {}, legacyMarkers {};
-static constexpr uint32_t kLegacyRotateMs = 250;
+static constexpr uint32_t kLegacyRotateMs = 1000; static uint32_t legacyStreak {};
 
 // The original bytes of every bluetoothd page a kext patched, for APFS's integrity check (BTLEAdvVerify.hpp, #62).
 // This hook sees BlueToolFixup's patches too when it runs outside BlueToolFixup's, that is when BTLEAdvFixup loads
@@ -544,7 +544,7 @@ static void armLegacyTimer() {
 static void sendLegacyCommands(void *that, IOService *provider, const StandardUSB::DeviceRequest &request,
                                const BTLEAdv::LgResult &r, uint32_t timeout) {
     for (unsigned i = 0; i < r.count; ++i) {
-        const IOReturn sent = sendExtra(that, provider, request, r.command[i].bytes, r.command[i].length, timeout);
+        const IOReturn sent = sendExtra(that, provider, request, r.command[i].bytes, r.command[i].length, timeout); legacyStreak = sent == kIOReturnSuccess ? 0 : legacyStreak + 1;
         if (sent == kIOReturnSuccess)
             noteHook("BTLEAdvLegacySends", bumpCounter(legacySends));
         else
@@ -572,7 +572,7 @@ static void legacyRotateTick(thread_call_param_t, thread_call_param_t) {
     }
     IOLockUnlock(hciLock);
     sendLegacyCommands(that, provider, request, r, 0);
-    if (again)
+    if (again && legacyStreak < 20)
         armLegacyTimer();
 }
 
