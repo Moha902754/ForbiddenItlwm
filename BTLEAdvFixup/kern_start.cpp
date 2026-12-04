@@ -536,7 +536,7 @@ static void publishLegacy() {
     for (unsigned i = 0; i < seen.used && used < sizeof(ops) - 16; ++i)
         used += size_t(snprintf(ops + used, sizeof(ops) - used, " %04x:%u", seen.op[i], seen.count[i]));
     IORegistryEntry::getRegistryRoot()->setProperty("BTLEAdvLegacyOpcodes", ops);
-    noteHook("BTLEAdvLegacyBuild", 2);   // 2: one command at a time, stops when the chip stops
+    noteHook("BTLEAdvLegacyBuild", 3);   // 3: also expires stuck markers itself
 }
 
 static void armLegacyTimer() {
@@ -587,11 +587,22 @@ static void legacyRotateTick(thread_call_param_t, thread_call_param_t) {
     }
     // bluetoothd has a command waiting for its reply: an extra command now would get its reply mixed up with it.
     // Try again next time instead.
-    bool busy = false;
+    bool busy = false, expired = false;
     if (lengthLock) {
+        const uint64_t now = nowNanoseconds();
         IOSimpleLockLock(lengthLock);
+        // Markers are only expired when the driver queues a new read. With the rotation waiting on them and
+        // nothing else talking to the chip, that never happens, so expire them here after the same 2 s.
+        if (irkMarkerCount && now - irkMarkerSinceNs > kIrkMarkerExpiryNs) {
+            irkMarkerHead = 0;
+            irkMarkerCount = 0;
+            irkMarkerSinceNs = 0;
+            expired = true;
+        }
         busy = irkMarkerCount != 0;
         IOSimpleLockUnlock(lengthLock);
+        if (expired)
+            noteHook("BTLEAdvIrkMarkersExpired", bumpCounter(irkMarkersExpired));
     }
     if (busy) {
         noteHook("BTLEAdvLegacyDeferred", bumpCounter(legacyDeferred));
