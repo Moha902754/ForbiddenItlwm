@@ -402,7 +402,7 @@ inline bool lgSpoofSupportedCommands(uint8_t *event, size_t length) {
 
 // What the controller really answered to three queries, before any change, for the registry: the HCI version byte of
 // 0x1001, the supported commands' octets 32 to 39 of 0x1002 and the LE features of 0x2003.
-struct LgSnap { uint8_t ver, cmds[8], feat[8]; bool haveVer, haveCmds, haveFeat; };
+struct LgSnap { uint8_t ver, cmds[8], feat[8], evLen1002; uint16_t len1002; bool haveVer, haveCmds, haveFeat; };
 // Returns true when something new was stored.
 inline bool lgCaptureReply(LgSnap &s, const uint8_t *event, size_t length) {
     if (!event || length < 6 || event[0] != kLgEvtCommandComplete || event[5] != kLgStatusOk)
@@ -413,10 +413,14 @@ inline bool lgCaptureReply(LgSnap &s, const uint8_t *event, size_t length) {
         s.haveVer = true;
         return true;
     }
-    if (op == 0x1002 && length >= 70) {
-        for (unsigned i = 0; i < 8; ++i)
-            s.cmds[i] = event[6 + 32 + i];
-        s.haveCmds = true;
+    if (op == 0x1002) {
+        s.len1002 = uint16_t(length);   // what arrived, in case it isn't the 70 bytes expected
+        s.evLen1002 = event[1];
+        if (length >= 70) {
+            for (unsigned i = 0; i < 8; ++i)
+                s.cmds[i] = event[6 + 32 + i];
+            s.haveCmds = true;
+        }
         return true;
     }
     if (op == kLgOpLeReadFeatures && length >= 14) {
@@ -426,6 +430,21 @@ inline bool lgCaptureReply(LgSnap &s, const uint8_t *event, size_t length) {
         return true;
     }
     return false;
+}
+
+// Command Complete for 0x1001 (Read Local Version): HCI version [6], revision [7..8], LMP version [9]. The 7265 says 6
+// (Bluetooth 4.0); this raises both to 9 (5.0) so a version check in bluetoothd doesn't turn extended advertising
+// down. Only the controller's real replies: the marker replies are rewritten before this is reached.
+inline bool lgSpoofVersion(uint8_t *event, size_t length) {
+    if (!event || length < 14 || event[0] != kLgEvtCommandComplete || event[1] < 12)
+        return false;
+    if (uint16_t(event[3] | event[4] << 8) != kLgOpReadLocalVersion || event[5] != kLgStatusOk)
+        return false;
+    if (event[6] >= 9 && event[9] >= 9)
+        return false;
+    event[6] = 9;
+    event[9] = 9;
+    return true;
 }
 
 // Every distinct HCI opcode seen going to the controller, with a count, so a report shows what bluetoothd sends on the

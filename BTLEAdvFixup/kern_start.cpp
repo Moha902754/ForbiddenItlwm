@@ -903,6 +903,8 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
                             legacyFeatSpoofed = true;
                         if (BTLEAdv::lgSpoofSupportedCommands(event, size))
                             legacyFeatSpoofed = true;
+                        if (BTLEAdv::lgSpoofVersion(event, size))
+                            legacyFeatSpoofed = true;
                     }
                 }
             }
@@ -914,11 +916,12 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
             if (snapNew) {
                 // The controller's real answers: "ver" is the HCI version (8 = 4.2, 9 = 5.0), "cmds" the supported
                 // commands' octets 32 to 39 (36 and 37 hold the extended advertising bits), "feat" the LE features.
-                char snap[160];
+                char snap[200];
                 int used = snprintf(snap, sizeof(snap), "ver %02x cmds", snapCopy.haveVer ? snapCopy.ver : 0xff);
                 for (unsigned i = 0; i < 8; ++i)
                     used += snprintf(snap + used, sizeof(snap) - size_t(used), " %02x", snapCopy.haveCmds ? snapCopy.cmds[i] : 0xff);
-                used += snprintf(snap + used, sizeof(snap) - size_t(used), " feat");
+                used += snprintf(snap + used, sizeof(snap) - size_t(used), " c1002 len %u ev %u feat",
+                                 unsigned(snapCopy.len1002), unsigned(snapCopy.evLen1002));
                 for (unsigned i = 0; i < 8; ++i)
                     used += snprintf(snap + used, sizeof(snap) - size_t(used), " %02x", snapCopy.haveFeat ? snapCopy.feat[i] : 0xff);
                 IORegistryEntry::getRegistryRoot()->setProperty("BTLEAdvLegacyReplies", snap);
