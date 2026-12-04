@@ -385,6 +385,49 @@ inline bool lgSpoofLeFeatures(uint8_t *event, size_t length) {
     return true;
 }
 
+// Sets, in the Command Complete for 0x1002 (Read Local Supported Commands), the bits for the extended advertising
+// commands this layer answers: octet 36 bits 0-7 are 0x2035 to 0x203C and octet 37 bit 0 is 0x203D. bluetoothd may
+// check them before it uses extended advertising. Event: [5]=status, [6..69]=the 64 octets, so octet n is event[6+n].
+inline bool lgSpoofSupportedCommands(uint8_t *event, size_t length) {
+    if (!event || length < 70 || event[0] != kLgEvtCommandComplete || event[1] < 68)
+        return false;
+    if (uint16_t(event[3] | event[4] << 8) != 0x1002 || event[5] != kLgStatusOk)
+        return false;
+    if (event[42] == 0xff && (event[43] & 0x01))
+        return false;
+    event[42] = 0xff;
+    event[43] |= 0x01;
+    return true;
+}
+
+// What the controller really answered to three queries, before any change, for the registry: the HCI version byte of
+// 0x1001, the supported commands' octets 32 to 39 of 0x1002 and the LE features of 0x2003.
+struct LgSnap { uint8_t ver, cmds[8], feat[8]; bool haveVer, haveCmds, haveFeat; };
+// Returns true when something new was stored.
+inline bool lgCaptureReply(LgSnap &s, const uint8_t *event, size_t length) {
+    if (!event || length < 6 || event[0] != kLgEvtCommandComplete || event[5] != kLgStatusOk)
+        return false;
+    const uint16_t op = uint16_t(event[3] | event[4] << 8);
+    if (op == kLgOpReadLocalVersion && length >= 7) {
+        s.ver = event[6];
+        s.haveVer = true;
+        return true;
+    }
+    if (op == 0x1002 && length >= 70) {
+        for (unsigned i = 0; i < 8; ++i)
+            s.cmds[i] = event[6 + 32 + i];
+        s.haveCmds = true;
+        return true;
+    }
+    if (op == kLgOpLeReadFeatures && length >= 14) {
+        for (unsigned i = 0; i < 8; ++i)
+            s.feat[i] = event[6 + i];
+        s.haveFeat = true;
+        return true;
+    }
+    return false;
+}
+
 // Every distinct HCI opcode seen going to the controller, with a count, so a report shows what bluetoothd sends on the
 // extended path (the capability queries are the only ones known for sure). Under the caller's lock.
 static constexpr unsigned kLgSeenMax = 48;

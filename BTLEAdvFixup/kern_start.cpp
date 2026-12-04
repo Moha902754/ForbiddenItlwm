@@ -58,6 +58,7 @@ static constexpr uint64_t kIrkMarkerExpiryNs = 2000000000ULL;
 static bool patchLegacy {};
 static BTLEAdv::LgState legacyState {};
 static BTLEAdv::LgSeen legacySeen {};
+static BTLEAdv::LgSnap legacySnap {};            // the controller's real answers, under lengthLock
 static void *legacyOwner {};                     // the controller the state belongs to (retained)
 static IOService *legacyProvider {};             // retained
 static StandardUSB::DeviceRequest legacyRequest {};
@@ -872,6 +873,8 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
             int irkAdd = -1, irkRes = -1, legacyStatus = -1;
             uint16_t legacyOp = 0;
             bool legacyFeatSpoofed = false;
+            bool snapNew = false;
+            BTLEAdv::LgSnap snapCopy {};
             if (patchIrkList || patchLegacy) {
                 if (irkMarkerCount) {
                     // -btleadvirklist or -btleadvlegacy: the marker's completion becomes the reply queued with it (the
@@ -892,7 +895,13 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
                         __atomic_store_n(&irkResolutionOn, false, __ATOMIC_RELAXED);
                     if (patchLegacy) {
                         legacyStatus = BTLEAdv::lgCompletionStatus(event, size, &legacyOp);
+                        if (BTLEAdv::lgCaptureReply(legacySnap, event, size)) {
+                            snapNew = true;
+                            snapCopy = legacySnap;
+                        }
                         if (BTLEAdv::lgSpoofLeFeatures(event, size))
+                            legacyFeatSpoofed = true;
+                        if (BTLEAdv::lgSpoofSupportedCommands(event, size))
                             legacyFeatSpoofed = true;
                     }
                 }
@@ -902,6 +911,18 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
             IOSimpleLockUnlock(lengthLock);
             if (legacyFeatSpoofed)
                 noteHook("BTLEAdvLegacyFeatSpoofed", 1);
+            if (snapNew) {
+                // The controller's real answers: "ver" is the HCI version (8 = 4.2, 9 = 5.0), "cmds" the supported
+                // commands' octets 32 to 39 (36 and 37 hold the extended advertising bits), "feat" the LE features.
+                char snap[160];
+                int used = snprintf(snap, sizeof(snap), "ver %02x cmds", snapCopy.haveVer ? snapCopy.ver : 0xff);
+                for (unsigned i = 0; i < 8; ++i)
+                    used += snprintf(snap + used, sizeof(snap) - size_t(used), " %02x", snapCopy.haveCmds ? snapCopy.cmds[i] : 0xff);
+                used += snprintf(snap + used, sizeof(snap) - size_t(used), " feat");
+                for (unsigned i = 0; i < 8; ++i)
+                    used += snprintf(snap + used, sizeof(snap) - size_t(used), " %02x", snapCopy.haveFeat ? snapCopy.feat[i] : 0xff);
+                IORegistryEntry::getRegistryRoot()->setProperty("BTLEAdvLegacyReplies", snap);
+            }
             if (irkRewrote)
                 noteHook("BTLEAdvIrkMarkersRewritten", bumpCounter(irkMarkersRewritten));
             if (irkAdd >= 0) {
