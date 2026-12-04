@@ -3,11 +3,11 @@ on:
   workflow_dispatch:
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - name: Get MacKernelSDK and Lilu
-        run: |
+        run:  |
           mkdir -p tree && cd tree
           git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git
           url=$(curl -s https://api.github.com/repos/acidanthera/Lilu/releases/latest | python3 -c "import sys,json; print([a['browser_download_url'] for a in json.load(sys.stdin)['assets'] if 'DEBUG' in a['name']][0])")
