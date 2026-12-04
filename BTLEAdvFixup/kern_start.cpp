@@ -864,7 +864,7 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
     if (held) {
         // Events shorter than 6 bytes can't be the one rewritten; they pass through untouched.
         if (bytesTransferred >= 6) {
-            uint8_t event[32] = {};
+            uint8_t event[260] = {};
             const size_t size = min(size_t(bytesTransferred), sizeof(event));
             buffer->readBytes(0, event, size);
             IOSimpleLockLock(lengthLock);
