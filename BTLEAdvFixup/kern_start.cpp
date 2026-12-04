@@ -65,7 +65,12 @@ static StandardUSB::DeviceRequest legacyRequest {};
 static bool legacyHaveRequest {};
 static thread_call_t legacyRotateCall {};
 static uint32_t legacySends {}, legacyFailures {}, legacyMarkers {};
-static constexpr uint32_t kLegacyRotateMs = 1000; static uint32_t legacyStreak {};
+static constexpr uint32_t kLegacyRotateMs = 1000;
+static constexpr uint32_t kLegacyAckWaitMs = 50;   // how long one command waits for the chip's reply
+static constexpr uint32_t kLegacyMaxStreak = 5;    // failed sends in a row before the timer stops
+static uint32_t legacyStreak {};
+static uint32_t legacyAcks {};                      // replies seen to the commands this kext sent
+static uint32_t legacyAckTimeouts {}, legacyDeferred {}, legacyStopped {};
 
 // The original bytes of every bluetoothd page a kext patched, for APFS's integrity check (BTLEAdvVerify.hpp, #62).
 // This hook sees BlueToolFixup's patches too when it runs outside BlueToolFixup's, that is when BTLEAdvFixup loads
@@ -531,6 +536,7 @@ static void publishLegacy() {
     for (unsigned i = 0; i < seen.used && used < sizeof(ops) - 16; ++i)
         used += size_t(snprintf(ops + used, sizeof(ops) - used, " %04x:%u", seen.op[i], seen.count[i]));
     IORegistryEntry::getRegistryRoot()->setProperty("BTLEAdvLegacyOpcodes", ops);
+    noteHook("BTLEAdvLegacyBuild", 2);   // 2: one command at a time, stops when the chip stops
 }
 
 static void armLegacyTimer() {
@@ -544,11 +550,28 @@ static void armLegacyTimer() {
 static void sendLegacyCommands(void *that, IOService *provider, const StandardUSB::DeviceRequest &request,
                                const BTLEAdv::LgResult &r, uint32_t timeout) {
     for (unsigned i = 0; i < r.count; ++i) {
-        const IOReturn sent = sendExtra(that, provider, request, r.command[i].bytes, r.command[i].length, timeout); legacyStreak = sent == kIOReturnSuccess ? 0 : legacyStreak + 1;
-        if (sent == kIOReturnSuccess)
-            noteHook("BTLEAdvLegacySends", bumpCounter(legacySends));
-        else
+        const uint32_t acksBefore = __atomic_load_n(&legacyAcks, __ATOMIC_RELAXED);
+        const IOReturn sent = sendExtra(that, provider, request, r.command[i].bytes, r.command[i].length, timeout);
+        if (sent != kIOReturnSuccess) {
+            const uint32_t streak = __atomic_add_fetch(&legacyStreak, 1, __ATOMIC_RELAXED);
             noteHook("BTLEAdvLegacyFailures", bumpCounter(legacyFailures));
+            noteHook("BTLEAdvLegacyLastError", uint32_t(sent));
+            noteHook("BTLEAdvLegacyLastErrorOp", r.command[i].length >= 2 ?
+                     uint32_t(r.command[i].bytes[0]) | (uint32_t(r.command[i].bytes[1]) << 8) : 0);
+            noteHook("BTLEAdvLegacyStreak", streak);
+            break;   // the rest of this batch would only fail the same way
+        }
+        __atomic_store_n(&legacyStreak, 0, __ATOMIC_RELAXED);
+        noteHook("BTLEAdvLegacySends", bumpCounter(legacySends));
+        // One command at a time: wait for the chip's reply before the next goes out. The 7265 takes one command at
+        // a time, and the kext used to send a whole set back to back. Bounded, so a missing reply only slows this.
+        uint32_t waited = 0;
+        while (__atomic_load_n(&legacyAcks, __ATOMIC_RELAXED) == acksBefore && waited < kLegacyAckWaitMs) {
+            IOSleep(1);
+            ++waited;
+        }
+        if (__atomic_load_n(&legacyAcks, __ATOMIC_RELAXED) == acksBefore)
+            noteHook("BTLEAdvLegacyAckTimeouts", bumpCounter(legacyAckTimeouts));
     }
 }
 
@@ -557,6 +580,24 @@ static void sendLegacyCommands(void *that, IOService *provider, const StandardUS
 static void legacyRotateTick(thread_call_param_t, thread_call_param_t) {
     if (!hciLock)
         return;
+    // The chip stopped answering: stop sending to it. The next command from bluetoothd that works starts it again.
+    if (__atomic_load_n(&legacyStreak, __ATOMIC_RELAXED) >= kLegacyMaxStreak) {
+        noteHook("BTLEAdvLegacyStopped", bumpCounter(legacyStopped));
+        return;
+    }
+    // bluetoothd has a command waiting for its reply: an extra command now would get its reply mixed up with it.
+    // Try again next time instead.
+    bool busy = false;
+    if (lengthLock) {
+        IOSimpleLockLock(lengthLock);
+        busy = irkMarkerCount != 0;
+        IOSimpleLockUnlock(lengthLock);
+    }
+    if (busy) {
+        noteHook("BTLEAdvLegacyDeferred", bumpCounter(legacyDeferred));
+        armLegacyTimer();
+        return;
+    }
     BTLEAdv::LgResult r {};
     void *that = nullptr;
     IOService *provider = nullptr;
@@ -572,7 +613,7 @@ static void legacyRotateTick(thread_call_param_t, thread_call_param_t) {
     }
     IOLockUnlock(hciLock);
     sendLegacyCommands(that, provider, request, r, 0);
-    if (again && legacyStreak < 20)
+    if (again)
         armLegacyTimer();
 }
 
@@ -937,6 +978,7 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
                 noteHook("BTLEAdvIrkResolutionStatus", uint32_t(irkRes));
             }
             if (legacyStatus >= 0) {
+                bumpCounter(legacyAcks);
                 // The controller's own answer to a legacy advertising command this kext sent (0 accepted; 0x0c or
                 // 0x12 refused), one registry key per command: BTLEAdvLegacyStatus2005 / 2006 / 2008 / 2009 / 200a.
                 const char *key = legacyOp == BTLEAdv::kLgOpSetRandomAddress ? "BTLEAdvLegacyStatus2005" :
