@@ -21,6 +21,7 @@
 #include "BTLEAdvAdvLog.hpp"
 #include "BTLEAdvKcSymbol.hpp"
 #include "BTLEAdvIrk.hpp"
+#include "BTLEAdvLegacy.hpp"
 
 // Patches bluetoothd's pages as they're validated, the same way BlueToolFixup does.
 // Lilu's onProcLoad route was tried first and didn't apply to this process.
@@ -43,12 +44,27 @@ static uint32_t irkPages {};
 static uint32_t irkAdds {}, irkRemoves {}, irkClears {}, irkUnknown {}, irkSendFailures {}, irkResolutionSent {};
 static uint32_t irkMarkers {}, irkMarkersRewritten {}, irkMarkersExpired {};
 static constexpr uint8_t kIrkMarkerQueueCap = 16;
-static uint8_t irkMarkerQueue[kIrkMarkerQueueCap] {};  // FIFO of statuses for pending 0x1001 markers (under lengthLock)
+static BTLEAdv::LgReply irkMarkerQueue[kIrkMarkerQueueCap] {};  // FIFO of replies for pending 0x1001 markers (under lengthLock)
 static uint8_t irkMarkerHead {}, irkMarkerCount {};
 static uint64_t irkMarkerSinceNs {};                   // when the oldest pending one went out
 static bool irkResolutionOn {};                  // LE Set Address Resolution Enable(1) sent since the last reset
 static int32_t irkLastAddStatus = -1, irkLastResolutionStatus = -1;   // the controller's own answers
 static constexpr uint64_t kIrkMarkerExpiryNs = 2000000000ULL;
+
+// Experimental, off by default: -btleadvlegacy lets bluetoothd's extended-advertising path run on a controller with
+// legacy (Bluetooth 4.x) advertising only, such as the Intel AC 7265 (BTLEAdvLegacy.hpp). Needs -btleadv. The
+// capability queries and the advertising-set commands are answered here, and one legacy advertiser rotates between
+// the enabled sets. legacyState, legacySeen and the retained controller are under hciLock.
+static bool patchLegacy {};
+static BTLEAdv::LgState legacyState {};
+static BTLEAdv::LgSeen legacySeen {};
+static void *legacyOwner {};                     // the controller the state belongs to (retained)
+static IOService *legacyProvider {};             // retained
+static StandardUSB::DeviceRequest legacyRequest {};
+static bool legacyHaveRequest {};
+static thread_call_t legacyRotateCall {};
+static uint32_t legacySends {}, legacyFailures {}, legacyMarkers {};
+static constexpr uint32_t kLegacyRotateMs = 250;
 
 // The original bytes of every bluetoothd page a kext patched, for APFS's integrity check (BTLEAdvVerify.hpp, #62).
 // This hook sees BlueToolFixup's patches too when it runs outside BlueToolFixup's, that is when BTLEAdvFixup loads
@@ -369,35 +385,11 @@ static void irkMarkerDone(void *owner, void *, IOReturn status, uint32_t bytesTr
         original.action(original.owner, original.parameter, status, reported);
 }
 
-static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data,
-                                   IOMemoryDescriptor *descriptor, unsigned int &length, IOUSBHostCompletion *completion,
-                                   uint32_t timeout, const uint8_t *hci, size_t hciLength) {
-    const BTLEAdv::IrkTranslation t = BTLEAdv::translateIrkCommand(hci, hciLength);
-    uint8_t status = 0x11;   // Unsupported Feature or Parameter Value, for a sub-op this doesn't know
-    if (t.length) {
-        const IOReturn sent = sendExtra(that, provider, request, t.command, t.length, timeout);
-        status = sent == kIOReturnSuccess ? 0x00 : 0x1f;
-        if (sent != kIOReturnSuccess)
-            noteHook("BTLEAdvIrkSendFailures", bumpCounter(irkSendFailures));
-        else if (t.kind == BTLEAdv::kIrkAdd)
-            noteHook("BTLEAdvIrkAdds", bumpCounter(irkAdds));
-        else if (t.kind == BTLEAdv::kIrkRemove)
-            noteHook("BTLEAdvIrkRemoves", bumpCounter(irkRemoves));
-        else
-            noteHook("BTLEAdvIrkClears", bumpCounter(irkClears));
-        if (sent == kIOReturnSuccess && t.kind == BTLEAdv::kIrkAdd && !__atomic_load_n(&irkResolutionOn, __ATOMIC_RELAXED)) {
-            static const uint8_t enable[4] = {uint8_t(BTLEAdv::kOpResolutionEnable & 0xff),
-                                              uint8_t(BTLEAdv::kOpResolutionEnable >> 8), 1, 1};
-            if (sendExtra(that, provider, request, enable, sizeof(enable), timeout) == kIOReturnSuccess) {
-                __atomic_store_n(&irkResolutionOn, true, __ATOMIC_RELAXED);
-                noteHook("BTLEAdvIrkResolutionSent", bumpCounter(irkResolutionSent));
-            } else {
-                noteHook("BTLEAdvIrkSendFailures", bumpCounter(irkSendFailures));
-            }
-        }
-    } else {
-        noteHook("BTLEAdvIrkUnknown", bumpCounter(irkUnknown));
-    }
+// The marker goes out in place of bluetoothd's own command (which the controller can't or mustn't see), and the reply
+// queued with it is what bluetoothd gets back: rewriteCompletion turns the marker's Command Complete into it.
+static IOReturn sendMarkerReply(void *that, IOService *provider, StandardUSB::DeviceRequest &request,
+                                IOMemoryDescriptor *descriptor, unsigned int &length, IOUSBHostCompletion *completion,
+                                uint32_t timeout, size_t hciLength, const BTLEAdv::LgReply &reply) {
     // The marker goes out in its own buffer: IOBluetoothHostControllerUSBTransport passes a read-only
     // IOMemoryDescriptor, so writing the marker into bluetoothd's descriptor returns 0 bytes.
     auto *markerBuf = IOBufferMemoryDescriptor::withBytes(BTLEAdv::kIrkMarker, sizeof(BTLEAdv::kIrkMarker),
@@ -419,7 +411,7 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
         if (irkMarkerCount < kIrkMarkerQueueCap) {
             if (!irkMarkerCount)
                 irkMarkerSinceNs = nowNanoseconds();
-            irkMarkerQueue[(irkMarkerHead + irkMarkerCount) % kIrkMarkerQueueCap] = status;
+            irkMarkerQueue[(irkMarkerHead + irkMarkerCount) % kIrkMarkerQueueCap] = reply;
             ++irkMarkerCount;
             queued = true;
         }
@@ -470,10 +462,179 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
     return result;
 }
 
+static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data,
+                                   IOMemoryDescriptor *descriptor, unsigned int &length, IOUSBHostCompletion *completion,
+                                   uint32_t timeout, const uint8_t *hci, size_t hciLength) {
+    const BTLEAdv::IrkTranslation t = BTLEAdv::translateIrkCommand(hci, hciLength);
+    uint8_t status = 0x11;   // Unsupported Feature or Parameter Value, for a sub-op this doesn't know
+    if (t.length) {
+        const IOReturn sent = sendExtra(that, provider, request, t.command, t.length, timeout);
+        status = sent == kIOReturnSuccess ? 0x00 : 0x1f;
+        if (sent != kIOReturnSuccess)
+            noteHook("BTLEAdvIrkSendFailures", bumpCounter(irkSendFailures));
+        else if (t.kind == BTLEAdv::kIrkAdd)
+            noteHook("BTLEAdvIrkAdds", bumpCounter(irkAdds));
+        else if (t.kind == BTLEAdv::kIrkRemove)
+            noteHook("BTLEAdvIrkRemoves", bumpCounter(irkRemoves));
+        else
+            noteHook("BTLEAdvIrkClears", bumpCounter(irkClears));
+        if (sent == kIOReturnSuccess && t.kind == BTLEAdv::kIrkAdd && !__atomic_load_n(&irkResolutionOn, __ATOMIC_RELAXED)) {
+            static const uint8_t enable[4] = {uint8_t(BTLEAdv::kOpResolutionEnable & 0xff),
+                                              uint8_t(BTLEAdv::kOpResolutionEnable >> 8), 1, 1};
+            if (sendExtra(that, provider, request, enable, sizeof(enable), timeout) == kIOReturnSuccess) {
+                __atomic_store_n(&irkResolutionOn, true, __ATOMIC_RELAXED);
+                noteHook("BTLEAdvIrkResolutionSent", bumpCounter(irkResolutionSent));
+            } else {
+                noteHook("BTLEAdvIrkSendFailures", bumpCounter(irkSendFailures));
+            }
+        }
+    } else {
+        noteHook("BTLEAdvIrkUnknown", bumpCounter(irkUnknown));
+    }
+    return sendMarkerReply(that, provider, request, descriptor, length, completion, timeout, hciLength,
+                           BTLEAdv::LgReply{BTLEAdv::kOpVendorLeMeta, 1, {status, 0, 0, 0, 0}});
+}
+
+// -btleadvlegacy: what the table of advertising sets holds, and what the controller last said to the legacy commands,
+// in the registry for reports. BTLEAdvLegacySets: per set the properties, interval (ms), own address type, whether it
+// is enabled, and its advertising data in hex. BTLEAdvLegacyOpcodes: every HCI opcode bluetoothd sent, with a count.
+static void publishLegacy() {
+    if (!hciLock)
+        return;
+    BTLEAdv::LgState copy;
+    BTLEAdv::LgSeen seen;
+    IOLockLock(hciLock);
+    copy = legacyState;
+    seen = legacySeen;
+    IOLockUnlock(hciLock);
+    char sets[900];
+    size_t used = size_t(snprintf(sets, sizeof(sets), "active %d on %d, programs %u rotations %u capability %u replies %u "
+                                  "truncated %u unknown %u malformed %u:", copy.active, copy.advOn ? 1 : 0, copy.n.programs,
+                                  copy.n.rotations, copy.n.capabilityReplies, copy.n.setReplies, copy.n.truncations,
+                                  copy.n.unknownSets, copy.n.malformed));
+    for (unsigned h = 0; h < BTLEAdv::kLgSets && used < sizeof(sets) - 120; ++h) {
+        const BTLEAdv::LgSet &x = copy.set[h];
+        if (!x.exists)
+            continue;
+        used += size_t(snprintf(sets + used, sizeof(sets) - used, " h%u props 0x%x int %u-%u own %u ch 0x%x %s data %u:",
+                                h, x.properties, x.intervalMin * 625 / 1000, x.intervalMax * 625 / 1000, x.ownType,
+                                x.channelMap, x.enabled ? "on" : "off", x.dataLength));
+        for (unsigned i = 0; i < x.dataLength && used < sizeof(sets) - 4; ++i)
+            used += size_t(snprintf(sets + used, sizeof(sets) - used, "%02x", x.data[i]));
+        used += size_t(snprintf(sets + used, sizeof(sets) - used, " scan %u;", x.scanLength));
+    }
+    IORegistryEntry::getRegistryRoot()->setProperty("BTLEAdvLegacySets", sets);
+    char ops[500];
+    used = 0;
+    ops[0] = 0;
+    for (unsigned i = 0; i < seen.used && used < sizeof(ops) - 16; ++i)
+        used += size_t(snprintf(ops + used, sizeof(ops) - used, " %04x:%u", seen.op[i], seen.count[i]));
+    IORegistryEntry::getRegistryRoot()->setProperty("BTLEAdvLegacyOpcodes", ops);
+}
+
+static void armLegacyTimer() {
+    if (!legacyRotateCall)
+        return;
+    uint64_t interval = 0;
+    nanoseconds_to_absolutetime(uint64_t(kLegacyRotateMs) * 1000000ULL, &interval);
+    thread_call_enter_delayed(legacyRotateCall, mach_absolute_time() + interval);
+}
+
+static void sendLegacyCommands(void *that, IOService *provider, const StandardUSB::DeviceRequest &request,
+                               const BTLEAdv::LgResult &r, uint32_t timeout) {
+    for (unsigned i = 0; i < r.count; ++i) {
+        const IOReturn sent = sendExtra(that, provider, request, r.command[i].bytes, r.command[i].length, timeout);
+        if (sent == kIOReturnSuccess)
+            noteHook("BTLEAdvLegacySends", bumpCounter(legacySends));
+        else
+            noteHook("BTLEAdvLegacyFailures", bumpCounter(legacyFailures));
+    }
+}
+
+// Timer: moves the one legacy advertiser to the next enabled set. It re-arms itself while two or more sets are enabled
+// and is armed again by the command that enables the second one.
+static void legacyRotateTick(thread_call_param_t, thread_call_param_t) {
+    if (!hciLock)
+        return;
+    BTLEAdv::LgResult r {};
+    void *that = nullptr;
+    IOService *provider = nullptr;
+    StandardUSB::DeviceRequest request {};
+    bool again = false;
+    IOLockLock(hciLock);
+    if (legacyHaveRequest && legacyOwner && BTLEAdv::lgEnabledCount(legacyState) >= 2) {
+        that = legacyOwner;
+        provider = legacyProvider;
+        request = legacyRequest;
+        BTLEAdv::lgRotate(legacyState, r);
+        again = true;
+    }
+    IOLockUnlock(hciLock);
+    sendLegacyCommands(that, provider, request, r, 0);
+    if (again)
+        armLegacyTimer();
+}
+
+// -btleadvlegacy: answers bluetoothd's capability queries and advertising-set commands itself (BTLEAdvLegacy.hpp).
+// Returns false when the command isn't one of those, and then nothing has changed.
+static bool handleLegacy(void *that, IOService *provider, StandardUSB::DeviceRequest &request,
+                         IOMemoryDescriptor *descriptor, unsigned int &length, IOUSBHostCompletion *completion,
+                         uint32_t timeout, const uint8_t *hci, size_t hciLength, IOReturn &result) {
+    if (!hciLock)
+        return false;
+    BTLEAdv::LgResult r {};
+    void *oldOwner = nullptr;
+    IOService *oldProvider = nullptr;
+    bool newOpcode = false, arm = false;
+    IOLockLock(hciLock);
+    newOpcode = BTLEAdv::lgNoteOpcode(legacySeen, BTLEAdv::hciOpcode(hci, hciLength));
+    if (legacyOwner != that) {
+        // A different controller starts from nothing. The object is retained: the rotation timer uses it later.
+        oldOwner = legacyOwner;
+        oldProvider = legacyProvider;
+        BTLEAdv::lgInit(legacyState);
+        legacyOwner = that;
+        legacyProvider = provider;
+        static_cast<IORegistryEntry *>(that)->retain();
+        if (provider)
+            provider->retain();
+        legacyHaveRequest = false;
+    }
+    r = BTLEAdv::lgOnCommand(legacyState, hci, hciLength);
+    if (r.handled) {
+        legacyRequest = request;
+        legacyHaveRequest = true;
+        arm = BTLEAdv::lgEnabledCount(legacyState) >= 2;
+        if (advLogOn)
+            advLog.onCommand(hci, hciLength, nowNanoseconds() / 1000000ULL);
+    }
+    IOLockUnlock(hciLock);
+    if (oldOwner)
+        static_cast<IORegistryEntry *>(oldOwner)->release();
+    if (oldProvider)
+        oldProvider->release();
+    if (newOpcode || r.handled)
+        publishLegacy();
+    if (!r.handled)
+        return false;
+    // The legacy commands go out first, from this thread, so their completions reach bluetoothd before the marker's.
+    sendLegacyCommands(that, provider, request, r, timeout);
+    if (arm)
+        armLegacyTimer();
+    noteHook("BTLEAdvLegacyMarkers", bumpCounter(legacyMarkers));
+    result = sendMarkerReply(that, provider, request, descriptor, length, completion, timeout, hciLength, r.reply);
+    if (advLogOn) {
+        const uint16_t op = BTLEAdv::hciOpcode(hci, hciLength);
+        if (op == BTLEAdv::kLgOpExtParams || op == BTLEAdv::kLgOpExtEnable)
+            publishAdvLog();
+    }
+    return true;
+}
+
 static IOReturn patched_device_request(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data,
                                        IOMemoryDescriptor *descriptor, unsigned int &length,
                                        IOUSBHostCompletion *completion, uint32_t timeout) {
-    uint8_t hci[32] = {};
+    uint8_t hci[64] = {};   // 64: LE Set Extended Advertising Data carries up to 4 + 31 bytes the legacy sets keep
     size_t hciLength = 0;
     // Every USB device comes through here, so only look at the Intel Bluetooth controller.
     // Class requests to the device carry HCI commands; bRequest isn't reliable for this.
@@ -488,7 +649,7 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
             descriptor->complete(kIODirectionOut);
         }
     }
-    if (patchIrkList && hciLength >= 3) {
+    if ((patchIrkList || patchLegacy) && hciLength >= 3) {
         const uint16_t op = BTLEAdv::hciOpcode(hci, hciLength);
         if (op == BTLEAdv::kOpHciReset) {
             __atomic_store_n(&irkResolutionOn, false, __ATOMIC_RELAXED);
@@ -500,9 +661,15 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
                 IOSimpleLockUnlock(lengthLock);
             }
         }
-        if (op == BTLEAdv::kOpVendorLeMeta)
+        if (patchIrkList && op == BTLEAdv::kOpVendorLeMeta)
             return sendIrkTranslation(that, provider, request, data, descriptor, length, completion, timeout, hci,
                                       hciLength);
+        if (patchLegacy) {
+            IOReturn legacyResult = kIOReturnSuccess;
+            if (handleLegacy(that, provider, request, descriptor, length, completion, timeout, hci, hciLength,
+                             legacyResult))
+                return legacyResult;
+        }
     }
     bool legacyScanAddress = false;
     unsigned remoteReads = 0;
@@ -702,13 +869,15 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
             IOSimpleLockLock(lengthLock);
             size_t rewritten = size;
             bool irkRewrote = false;
-            int irkAdd = -1, irkRes = -1;
-            if (patchIrkList) {
+            int irkAdd = -1, irkRes = -1, legacyStatus = -1;
+            uint16_t legacyOp = 0;
+            if (patchIrkList || patchLegacy) {
                 if (irkMarkerCount) {
-                    // -btleadvirklist: the marker's completion becomes the vendor command's; the standard commands'
-                    // own completions pass through, their status noted.
-                    const uint8_t markerStatus = irkMarkerQueue[irkMarkerHead];
-                    rewritten = BTLEAdv::rewriteIrkMarker(event, size, markerStatus, &irkRewrote);
+                    // -btleadvirklist or -btleadvlegacy: the marker's completion becomes the reply queued with it (the
+                    // vendor command's, or an advertising command's); the standard commands' own completions pass
+                    // through, their status noted.
+                    const BTLEAdv::LgReply markerReply = irkMarkerQueue[irkMarkerHead];
+                    rewritten = BTLEAdv::rewriteMarkerReply(event, size, markerReply, &irkRewrote);
                     if (irkRewrote) {
                         irkMarkerHead = uint8_t((irkMarkerHead + 1) % kIrkMarkerQueueCap);
                         --irkMarkerCount;
@@ -720,6 +889,8 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
                     irkRes = BTLEAdv::irkCompletionStatus(event, size, BTLEAdv::kOpResolutionEnable);
                     if (irkRes > 0)   // refused (e.g. 0x0c while scanning): tried again at the next add
                         __atomic_store_n(&irkResolutionOn, false, __ATOMIC_RELAXED);
+                    if (patchLegacy)
+                        legacyStatus = BTLEAdv::lgCompletionStatus(event, size, &legacyOp);
                 }
             }
             if (!irkRewrote && delayed->lengthWrapped)
@@ -734,6 +905,16 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
             if (irkRes >= 0) {
                 __atomic_store_n(&irkLastResolutionStatus, irkRes, __ATOMIC_RELAXED);
                 noteHook("BTLEAdvIrkResolutionStatus", uint32_t(irkRes));
+            }
+            if (legacyStatus >= 0) {
+                // The controller's own answer to a legacy advertising command this kext sent (0 accepted; 0x0c or
+                // 0x12 refused), one registry key per command: BTLEAdvLegacyStatus2005 / 2006 / 2008 / 2009 / 200a.
+                const char *key = legacyOp == BTLEAdv::kLgOpSetRandomAddress ? "BTLEAdvLegacyStatus2005" :
+                                  legacyOp == BTLEAdv::kLgOpSetAdvParams ? "BTLEAdvLegacyStatus2006" :
+                                  legacyOp == BTLEAdv::kLgOpSetAdvData ? "BTLEAdvLegacyStatus2008" :
+                                  legacyOp == BTLEAdv::kLgOpSetScanRspData ? "BTLEAdvLegacyStatus2009" :
+                                                                             "BTLEAdvLegacyStatus200a";
+                noteHook(key, uint32_t(legacyStatus));
             }
             // writeBytes returns the number of bytes written, not an IOReturn. The shrunk size may only
             // be claimed when every rewritten byte is really in the buffer: forwarding the original
@@ -782,7 +963,7 @@ static IOReturn patched_pipe_io(void *that, IOMemoryDescriptor *dataBuffer, uint
         // -btleadvirklist: wrap every interrupt IN read so pre-submitted reads also see marker and
         // resolving-list completions; expire stuck markers after 2 s.
         bool irkExpired = false;
-        if (patchIrkList) {
+        if (patchIrkList || patchLegacy) {
             if (irkMarkerCount && now - irkMarkerSinceNs > kIrkMarkerExpiryNs) {
                 irkMarkerHead = 0;
                 irkMarkerCount = 0;
@@ -862,6 +1043,15 @@ PluginConfiguration ADDPR(config) {
         patchDuplicateFilter = checkKernelArgument("-btleadvnodupfilter");
         patchLocalKeys = checkKernelArgument("-btleadvlocalkeys");
         patchIrkList = checkKernelArgument("-btleadvirklist");
+        // Experimental: -btleadvlegacy answers bluetoothd's extended advertising commands for a controller that only
+        // has legacy advertising (Bluetooth 4.x), and rotates one legacy advertiser between the sets.
+        patchLegacy = checkKernelArgument("-btleadvlegacy");
+        if (patchLegacy) {
+            BTLEAdv::lgInit(legacyState);
+            legacyRotateCall = thread_call_allocate(legacyRotateTick, nullptr);
+            if (!legacyRotateCall)
+                SYSLOG("btleadv", "no timer for -btleadvlegacy, the sets won't rotate");
+        }
         {
             uint32_t sched = 0;
             advLogOn = checkKernelArgument("-btleadvlog") ||
