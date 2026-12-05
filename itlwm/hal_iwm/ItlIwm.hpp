@@ -383,6 +383,11 @@ public:
     static void    iwm_delete_key(struct ieee80211com *,
                                   struct ieee80211_node *, struct ieee80211_key *);
     static void    iwm_calib_timeout(void *);
+    static void    iwm_awdl_timeout(void *);
+    static void    iwm_awdl_task(void *);
+    void    iwm_awdl_schedule(struct iwm_softc *);
+    void    iwm_awdl_probe_run(struct iwm_softc *);
+    int    iwm_awdl_binding_two(struct iwm_softc *, struct iwm_node *);
     int    iwm_media_change(struct _ifnet *);
     static void    iwm_newstate_task(void *);
     static int    iwm_newstate(struct ieee80211com *, enum ieee80211_state, int);

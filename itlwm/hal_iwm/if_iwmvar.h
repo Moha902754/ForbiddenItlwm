@@ -672,6 +672,9 @@ struct iwm_softc {
     uint8_t non_shared_ant;
     
     int sc_mqrx_supported;
+    struct timeout sc_awdl_to;
+    struct task sc_awdl_task;
+    int sc_awdl_done;
     int sc_integrated;
     int sc_ltr_delay;
     int sc_xtal_latency;

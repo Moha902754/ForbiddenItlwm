@@ -3161,8 +3161,11 @@ out:
     if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) == 0) {
         if (err)
             task_add(systq, &sc->init_task);
-        else
+        else {
             sc->sc_newstate(ic, nstate, arg);
+            if (nstate == IEEE80211_S_RUN)
+                that->iwm_awdl_schedule(sc);
+        }
     }
     //        refcnt_rele_wake(&sc->task_refs);
     splx(s);
@@ -3198,6 +3201,8 @@ iwm_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
          }
         timeout_del(&sc->sc_calib_to);
         that->iwm_del_task(sc, systq, &sc->ba_task);
+        timeout_del(&sc->sc_awdl_to);
+        that->iwm_del_task(sc, systq, &sc->sc_awdl_task);
         that->iwm_del_task(sc, systq, &sc->mac_ctxt_task);
         that->iwm_del_task(sc, systq, &sc->chan_ctxt_task);
     }
@@ -4972,6 +4977,9 @@ iwm_attach(struct iwm_softc *sc, struct pci_attach_args *pa)
     task_set(&sc->ba_task, iwm_ba_task, sc, "ba_task");
     task_set(&sc->mac_ctxt_task, iwm_mac_ctxt_task, sc, "mac_ctxt_task");
     task_set(&sc->chan_ctxt_task, iwm_chan_ctxt_task, sc, "chan_ctxt_task");
+    timeout_set(&sc->sc_awdl_to, iwm_awdl_timeout, sc);
+    task_set(&sc->sc_awdl_task, iwm_awdl_task, sc, "awdl_task");
+    sc->sc_awdl_done = 0;
     
     ic->ic_node_alloc = iwm_node_alloc;
     ic->ic_bgscan_start = iwm_bgscan;
@@ -5335,4 +5343,116 @@ iwm_activate(struct iwm_softc *sc, int act)
     }
     
     return 0;
+}
+
+
+#include <pexpert/pexpert.h>
+/* ---- AWDL listener probe, stage 1. Opt-in: boot-arg -itlawdliwmprobe. One shot per boot. ---- */
+void ItlIwm::
+iwm_awdl_timeout(void *arg)
+{
+    struct iwm_softc *sc = (struct iwm_softc *)arg;
+    task_add(systq, &sc->sc_awdl_task);
+}
+
+void ItlIwm::
+iwm_awdl_task(void *arg)
+{
+    struct iwm_softc *sc = (struct iwm_softc *)arg;
+    ItlIwm *that = container_of(sc, ItlIwm, com);
+    int s = splnet();
+    that->iwm_awdl_probe_run(sc);
+    splx(s);
+}
+
+void ItlIwm::
+iwm_awdl_schedule(struct iwm_softc *sc)
+{
+    uint32_t flag = 0;
+    if (sc->sc_awdl_done)
+        return;
+    if (!PE_parse_boot_argn("-itlawdliwmprobe", &flag, sizeof(flag)))
+        return;
+    getController()->setProperty("ITLAWDLProbeStage", "scheduled");
+    timeout_add_msec(&sc->sc_awdl_to, 5000);
+}
+
+int ItlIwm::
+iwm_awdl_binding_two(struct iwm_softc *sc, struct iwm_node *in)
+{
+    struct iwm_binding_cmd cmd;
+    struct iwm_phy_ctxt *phyctxt = in->in_phyctxt;
+    uint32_t status = 0;
+    size_t len;
+    int i, err;
+
+    if (phyctxt == NULL)
+        return EINVAL;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.id_and_color = htole32(IWM_FW_CMD_ID_AND_COLOR(phyctxt->id, phyctxt->color));
+    cmd.action = htole32(IWM_FW_CTXT_ACTION_MODIFY);
+    cmd.phy = cmd.id_and_color;
+    cmd.macs[0] = htole32(IWM_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color));
+    cmd.macs[1] = htole32(IWM_FW_CMD_ID_AND_COLOR(1, 0));
+    for (i = 2; i < IWM_MAX_MACS_IN_BINDING; i++)
+        cmd.macs[i] = htole32(IWM_FW_CTXT_INVALID);
+    if (IEEE80211_IS_CHAN_2GHZ(phyctxt->channel) ||
+        !isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_CDB_SUPPORT))
+        cmd.lmac_id = htole32(IWM_LMAC_24G_INDEX);
+    else
+        cmd.lmac_id = htole32(IWM_LMAC_5G_INDEX);
+    if (isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_BINDING_CDB_SUPPORT))
+        len = sizeof(cmd);
+    else
+        len = sizeof(struct iwm_binding_cmd_v1);
+    err = iwm_send_cmd_pdu_status(sc, IWM_BINDING_CONTEXT_CMD, len, &cmd, &status);
+    if (err == 0 && status != 0)
+        err = EIO;
+    return err;
+}
+
+void ItlIwm::
+iwm_awdl_probe_run(struct iwm_softc *sc)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct iwm_node *in = (struct iwm_node *)ic->ic_bss;
+    struct iwm_mac_ctx_cmd cmd;
+    int err;
+
+    if (sc->sc_awdl_done || (sc->sc_flags & IWM_FLAG_SHUTDOWN))
+        return;
+    if (ic->ic_state != IEEE80211_S_RUN || in == NULL || in->in_phyctxt == NULL ||
+        !(sc->sc_flags & IWM_FLAG_MAC_ACTIVE) || !(sc->sc_flags & IWM_FLAG_BINDING_ACTIVE)) {
+        getController()->setProperty("ITLAWDLProbeStage", "not-ready");
+        return;
+    }
+    if (in->in_id == 1) {
+        getController()->setProperty("ITLAWDLProbeStage", "id-clash");
+        return;
+    }
+    sc->sc_awdl_done = 1;
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.id_and_color = htole32(IWM_FW_CMD_ID_AND_COLOR(1, 0));
+    cmd.action = htole32(IWM_FW_CTXT_ACTION_ADD);
+    cmd.mac_type = htole32(IWM_FW_MAC_TYPE_LISTENER);
+    cmd.tsf_id = htole32(IWM_TSF_ID_B);
+    IEEE80211_ADDR_COPY(cmd.node_addr, ic->ic_myaddr);
+    IEEE80211_ADDR_COPY(cmd.bssid_addr, etherbroadcastaddr);
+    cmd.cck_rates = htole32(0x0f);
+    cmd.ofdm_rates = htole32(0x15);
+    cmd.filter_flags = htole32(IWM_MAC_FILTER_IN_CONTROL_AND_MGMT);
+    err = iwm_send_cmd_pdu(sc, IWM_MAC_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+    XYLog("AWDL-PROBE: listener mac add err=%d\n", err);
+    getController()->setProperty("ITLAWDLProbeMacResult", (unsigned long long)(uint32_t)err, 32);
+    if (err) {
+        getController()->setProperty("ITLAWDLProbeStage", "mac-refused");
+        return;
+    }
+    getController()->setProperty("ITLAWDLProbeStage", "mac-added");
+
+    err = iwm_awdl_binding_two(sc, in);
+    XYLog("AWDL-PROBE: binding modify (2 macs) err=%d\n", err);
+    getController()->setProperty("ITLAWDLProbeBindResult", (unsigned long long)(uint32_t)err, 32);
+    getController()->setProperty("ITLAWDLProbeStage", err ? "bind-refused" : "bound-two-macs");
 }
