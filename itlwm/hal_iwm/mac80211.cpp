@@ -1598,6 +1598,10 @@ iwm_clear_oactive(struct iwm_softc *sc, struct iwm_tx_ring *ring)
 #define TX_RES_RATE_TABLE_COL_GET(_f) (((_f) & TX_RES_RATE_TABLE_COLOR_MSK) >>\
                        TX_RES_RATE_TABLE_COLOR_POS)
 
+/* ---- AWDL stage 3b state, shared by iwm_rx_tx_cmd, iwm_tx_fill_cmd, iwm_tx and the send step ---- */
+static int awdlTxSendingFlag, awdlTxStaReady, awdlTxPending;
+static uint32_t awdlTxSent, awdlTxDone, awdlTxDoneStatus, awdlTxDoneRate, awdlTxDoneFail, awdlTxDoneMedia;
+
 void ItlIwm::
 iwm_rx_tx_cmd(struct iwm_softc *sc, struct iwm_rx_packet *pkt,
               struct iwm_rx_data *data)
@@ -1629,6 +1633,18 @@ iwm_rx_tx_cmd(struct iwm_softc *sc, struct iwm_rx_packet *pkt,
         return;
     
     sc->sc_tx_timer[qid] = 0;
+    if (qid == IWM_DQA_INJECT_MONITOR_QUEUE && awdlTxStaReady) {
+        ++awdlTxDone;
+        awdlTxDoneStatus = le16toh(iwl_mvm_get_agg_status(sc, tx_resp)->status);
+        awdlTxDoneRate = le32toh(tx_resp->initial_rate);
+        awdlTxDoneFail = tx_resp->failure_frame;
+        awdlTxDoneMedia = le16toh(tx_resp->wireless_media_time);
+        getController()->setProperty("ITLAWDLTxDone", (unsigned long long)awdlTxDone, 32);
+        getController()->setProperty("ITLAWDLTxDoneStatus", (unsigned long long)awdlTxDoneStatus, 32);
+        getController()->setProperty("ITLAWDLTxDoneRate", (unsigned long long)awdlTxDoneRate, 32);
+        getController()->setProperty("ITLAWDLTxDoneFailures", (unsigned long long)awdlTxDoneFail, 32);
+        getController()->setProperty("ITLAWDLTxDoneMediaTime", (unsigned long long)awdlTxDoneMedia, 32);
+    }
     
     ring = &sc->txq[qid];
     txd = &ring->data[idx];
@@ -1751,7 +1767,7 @@ iwm_tx_fill_cmd(struct iwm_softc *sc, struct iwm_node *in,
     if (IEEE80211_IS_MULTICAST(wh->i_addr1) ||
         type != IEEE80211_FC0_TYPE_DATA) {
         /* for non-data, use the lowest supported rate */
-        ridx = min_ridx;
+        ridx = awdlTxSendingFlag ? IWL_FIRST_OFDM_RATE : min_ridx;
         tx->data_retry_limit = IWM_MGMT_DFAULT_RETRY_LIMIT;
     } else if (ic->ic_fixed_mcs != -1) {
         if (ni->ni_flags & IEEE80211_NODE_VHT)
@@ -1839,6 +1855,8 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
         qid = IWM_DQA_MIN_MGMT_QUEUE + ac;
     else
         qid = ac;
+    if (awdlTxSendingFlag)
+        qid = IWM_DQA_INJECT_MONITOR_QUEUE;
     
     if (hasqos) {
         struct ieee80211_tx_ba *ba;
@@ -1954,7 +1972,7 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
         flags |= (IWM_TX_CMD_FLG_ACK | IWM_TX_CMD_FLG_BAR);
     }
     
-    tx->sta_id = IWM_STATION_ID;
+    tx->sta_id = awdlTxSendingFlag ? IWM_MONITOR_STA_ID : IWM_STATION_ID;
     
     if (type == IEEE80211_FC0_TYPE_MGT) {
         if (subtype == IEEE80211_FC0_SUBTYPE_ASSOC_REQ ||
@@ -2081,7 +2099,7 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
         sc->qfullmsk |= 1 << ring->qid;
     }
     
-    if (ic->ic_if.if_flags & IFF_UP)
+    if ((ic->ic_if.if_flags & IFF_UP) && !awdlTxSendingFlag)
         sc->sc_tx_timer[ring->qid] = 15;
     
 #ifdef AIRPORT_WCL
@@ -2122,7 +2140,7 @@ iwm_update_sched(struct iwm_softc *sc, int qid, int cur, uint8_t sta_id, uint16_
     }
 
     len = howmany(len, 4);
-    bc_ent = htole16(len | (IWM_STATION_ID << 12));
+    bc_ent = htole16(len | (sta_id << 12));
     scd_bc_tbl[qid].tfd_offset[cur] = bc_ent;
     if (cur < IWM_TFD_QUEUE_SIZE_BC_DUP) {
         scd_bc_tbl[qid].tfd_offset[IWM_TFD_QUEUE_SIZE_MAX + cur] = bc_ent;
@@ -5588,7 +5606,91 @@ iwm_awdl_tx_setup(struct iwm_softc *sc, struct iwm_node *in)
         return err;
     }
     getController()->setProperty("ITLAWDLTxStage", "sta-added");
+    awdlTxStaReady = 1;
+    {
+        uint32_t f = 0, n = 1;
+        if (PE_parse_boot_argn("-itlawdliwmsend", &f, sizeof(f))) {
+            PE_parse_boot_argn("itlawdliwmsendn", &n, sizeof(n));
+            if (n < 1)
+                n = 1;
+            if (n > 50)
+                n = 50;
+            awdlTxPending = (int)n;
+            getController()->setProperty("ITLAWDLTxPlanned", (unsigned long long)n, 32);
+            timeout_add_msec(&sc->sc_awdl_to, 15000);
+        }
+    }
     return 0;
+}
+
+/* ---- AWDL stage 3b: build one sync frame with macOS's AWDL code and send it on the listener queue. ---- */
+int ItlIwm::
+iwm_awdl_tx_send(struct iwm_softc *sc)
+{
+#if defined(ITL_AWDL_NATIVE)
+    /* The frame builder only works inside the command gate. */
+    if (!getMainWorkLoop()->inGate()) {
+        int r = ENXIO;
+        getMainCommandGate()->runAction([](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
+            auto sc = static_cast<struct iwm_softc *>(arg0);
+            auto that = container_of(sc, ItlIwm, com);
+            *static_cast<int *>(arg1) = that->iwm_awdl_tx_send(sc);
+            return kIOReturnSuccess;
+        }, sc, &r);
+        return r;
+    }
+    extern IOReturn itlAWDLBuildSyncProbe(IOEthernetController *, mbuf_t *, uint64_t);
+    extern bool itlAWDLCopyAddress(uint8_t *);
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct iwm_node *in = (struct iwm_node *)ic->ic_bss;
+    mbuf_t packet = NULL;
+    uint8_t lis[6];
+    struct timeval tv;
+    int err;
+
+    if (!awdlTxStaReady || (sc->sc_flags & IWM_FLAG_SHUTDOWN) || ic->ic_state != IEEE80211_S_RUN ||
+        in == NULL || in->in_phyctxt == NULL) {
+        getController()->setProperty("ITLAWDLTxStage", "send-not-ready");
+        return EAGAIN;
+    }
+    getmicrouptime(&tv);
+    const uint64_t nowUS = (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
+    const IOReturn built = itlAWDLBuildSyncProbe(getController(), &packet, nowUS);
+    getController()->setProperty("ITLAWDLTxBuild", (unsigned long long)(uint32_t)built, 32);
+    if (built != kIOReturnSuccess || packet == NULL || mbuf_len(packet) < 24) {
+        if (packet)
+            mbuf_freem(packet);
+        getController()->setProperty("ITLAWDLTxStage", "build-failed");
+        return EIO;
+    }
+    {
+        const uint8_t *fp = (const uint8_t *)mbuf_data(packet);
+        char hs[40];
+        snprintf(hs, sizeof(hs), "%02x%02x %02x%02x %02x%02x%02x%02x%02x%02x", fp[0], fp[1], fp[2], fp[3],
+                 fp[4], fp[5], fp[6], fp[7], fp[8], fp[9]);
+        getController()->setProperty("ITLAWDLTxFrameLen", (unsigned long long)mbuf_len(packet), 32);
+        getController()->setProperty("ITLAWDLTxFrameHead", (const char *)hs);
+        getController()->setProperty("ITLAWDLTxSrcMatchesListener",
+            (unsigned long long)(itlAWDLCopyAddress(lis) && memcmp(fp + 10, lis, 6) == 0 ? 1 : 0), 32);
+    }
+    struct ieee80211_node *node = ieee80211_ref_node(ic->ic_bss);
+    awdlTxSendingFlag = 1;
+    err = iwm_tx(sc, packet, node, EDCA_AC_BE);
+    awdlTxSendingFlag = 0;
+    getController()->setProperty("ITLAWDLTxSubmit", (unsigned long long)(uint32_t)err, 32);
+    if (err) {
+        ieee80211_release_node(ic, node);
+        getController()->setProperty("ITLAWDLTxStage", "tx-refused");
+        return err;
+    }
+    ++awdlTxSent;
+    getController()->setProperty("ITLAWDLTxSent", (unsigned long long)awdlTxSent, 32);
+    getController()->setProperty("ITLAWDLTxStage", "frame-queued");
+    return 0;
+#else
+    getController()->setProperty("ITLAWDLTxStage", "not-compiled");
+    return ENOTSUP;
+#endif
 }
 
 void ItlIwm::
@@ -5599,6 +5701,13 @@ iwm_awdl_probe_run(struct iwm_softc *sc)
     struct iwm_mac_ctx_cmd cmd;
     int err;
 
+    if (awdlTxPending > 0) {
+        if (iwm_awdl_tx_send(sc) == 0 && --awdlTxPending > 0)
+            timeout_add_msec(&sc->sc_awdl_to, 100);
+        else
+            awdlTxPending = 0;
+        return;
+    }
     if (sc->sc_awdl_done || (sc->sc_flags & IWM_FLAG_SHUTDOWN))
         return;
     if (ic->ic_state != IEEE80211_S_RUN || in == NULL || in->in_phyctxt == NULL ||
