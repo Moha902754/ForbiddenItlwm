@@ -1601,6 +1601,9 @@ iwm_clear_oactive(struct iwm_softc *sc, struct iwm_tx_ring *ring)
 /* ---- AWDL stage 3b state, shared by iwm_rx_tx_cmd, iwm_tx_fill_cmd, iwm_tx and the send step ---- */
 static int awdlTxSendingFlag, awdlTxStaReady, awdlTxPending, awdlTxDiagDue;
 static uint32_t awdlTxSent, awdlTxDone, awdlTxDoneStatus, awdlTxDoneRate, awdlTxDoneFail, awdlTxDoneMedia;
+/* ---- AWDL stage 3c: continuous sending ---- */
+static int awdlTxRun, awdlTxRunGen;
+static uint32_t awdlTxRunOk, awdlTxRunBad, awdlTxRunStalls, awdlTxRunErrors;
 
 void ItlIwm::
 iwm_rx_tx_cmd(struct iwm_softc *sc, struct iwm_rx_packet *pkt,
@@ -1643,6 +1646,10 @@ iwm_rx_tx_cmd(struct iwm_softc *sc, struct iwm_rx_packet *pkt,
     sc->sc_tx_timer[qid] = 0;
     if (qid == IWM_DQA_INJECT_MONITOR_QUEUE && awdlTxStaReady) {
         ++awdlTxDone;
+        if ((le16toh(iwl_mvm_get_agg_status(sc, tx_resp)->status) & IWM_TX_STATUS_MSK) == IWM_TX_STATUS_SUCCESS)
+            getController()->setProperty("ITLAWDLTxRunOk", (unsigned long long)++awdlTxRunOk, 32);
+        else
+            getController()->setProperty("ITLAWDLTxRunBad", (unsigned long long)++awdlTxRunBad, 32);
         awdlTxDoneStatus = le16toh(iwl_mvm_get_agg_status(sc, tx_resp)->status);
         awdlTxDoneRate = le32toh(tx_resp->initial_rate);
         awdlTxDoneFail = tx_resp->failure_frame;
@@ -3324,6 +3331,10 @@ iwm_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
         that->iwm_del_task(sc, systq, &sc->ba_task);
         timeout_del(&sc->sc_awdl_to);
         that->iwm_del_task(sc, systq, &sc->sc_awdl_task);
+        if (awdlTxRun) {
+            awdlTxRun = 0;
+            that->getController()->setProperty("ITLAWDLTxRunStage", "stopped-left-run");
+        }
         that->iwm_del_task(sc, systq, &sc->mac_ctxt_task);
         that->iwm_del_task(sc, systq, &sc->chan_ctxt_task);
     }
@@ -5622,6 +5633,18 @@ iwm_awdl_tx_setup(struct iwm_softc *sc, struct iwm_node *in)
     getController()->setProperty("ITLAWDLTxStage", "sta-added");
     awdlTxStaReady = 1;
     {
+        uint32_t run = 0;
+        if (PE_parse_boot_argn("-itlawdliwmrun", &run, sizeof(run))) {
+            awdlTxRun = 1;
+            awdlTxRunGen = sc->sc_generation;
+            getController()->setProperty("ITLAWDLTxRunStage", "armed");
+            getController()->setProperty("ITLAWDLTxRunChannel",
+                (unsigned long long)ieee80211_chan2ieee(&sc->sc_ic, in->in_phyctxt->channel), 32);
+            timeout_add_msec(&sc->sc_awdl_to, 15000);
+            return 0;
+        }
+    }
+    {
         uint32_t f = 0, n = 1;
         if (PE_parse_boot_argn("-itlawdliwmsend", &f, sizeof(f))) {
             PE_parse_boot_argn("itlawdliwmsendn", &n, sizeof(n));
@@ -5749,6 +5772,42 @@ iwm_awdl_probe_run(struct iwm_softc *sc)
     struct iwm_mac_ctx_cmd cmd;
     int err;
 
+    if (awdlTxRun) {
+        static int stallsInRow, errorsInRow;
+        const char *stop = NULL;
+        int next = 110;
+        if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) || sc->sc_generation != awdlTxRunGen) {
+            stop = "stopped-reset";
+        } else if (sc->txq[IWM_DQA_INJECT_MONITOR_QUEUE].queued >= 16) {
+            /* The transmit watchdog is off for this queue, so never let frames pile up. */
+            getController()->setProperty("ITLAWDLTxRunStalls", (unsigned long long)++awdlTxRunStalls, 32);
+            next = 500;
+            if (++stallsInRow >= 60)
+                stop = "stopped-queue-stuck";
+        } else {
+            stallsInRow = 0;
+            const int r = iwm_awdl_tx_send(sc);
+            if (r == 0) {
+                errorsInRow = 0;
+                getController()->setProperty("ITLAWDLTxRunStage", "running");
+            } else if (r == EAGAIN) {
+                next = 1000;
+                getController()->setProperty("ITLAWDLTxRunStage", "waiting");
+            } else {
+                getController()->setProperty("ITLAWDLTxRunErrors", (unsigned long long)++awdlTxRunErrors, 32);
+                next = 1000;
+                if (++errorsInRow >= 20)
+                    stop = "stopped-errors";
+            }
+        }
+        if (stop) {
+            awdlTxRun = 0;
+            getController()->setProperty("ITLAWDLTxRunStage", stop);
+        } else {
+            timeout_add_msec(&sc->sc_awdl_to, next);
+        }
+        return;
+    }
     if (awdlTxPending > 0) {
         static int awdlTxRetries;
         const int r = iwm_awdl_tx_send(sc);
