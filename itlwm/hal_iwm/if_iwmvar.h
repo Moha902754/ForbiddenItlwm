@@ -672,7 +672,7 @@ struct iwm_softc {
     uint8_t non_shared_ant;
     
     int sc_mqrx_supported;
-    CTimeout sc_awdl_to;
+    CTimeout *sc_awdl_to;
     struct task sc_awdl_task;
     int sc_awdl_done;
     int sc_integrated;
