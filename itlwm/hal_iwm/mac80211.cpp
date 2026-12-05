@@ -5660,8 +5660,9 @@ iwm_awdl_tx_send(struct iwm_softc *sc)
     if (built != kIOReturnSuccess || packet == NULL || mbuf_len(packet) < 24) {
         if (packet)
             mbuf_freem(packet);
-        getController()->setProperty("ITLAWDLTxStage", "build-failed");
-        return EIO;
+        getController()->setProperty("ITLAWDLTxStage",
+            built == kIOReturnNotReady ? "waiting-for-template" : "build-failed");
+        return built == kIOReturnNotReady ? EAGAIN : EIO;
     }
     {
         const uint8_t *fp = (const uint8_t *)mbuf_data(packet);
@@ -5702,10 +5703,16 @@ iwm_awdl_probe_run(struct iwm_softc *sc)
     int err;
 
     if (awdlTxPending > 0) {
-        if (iwm_awdl_tx_send(sc) == 0 && --awdlTxPending > 0)
+        static int awdlTxRetries;
+        const int r = iwm_awdl_tx_send(sc);
+        if (r == 0 && --awdlTxPending > 0) {
             timeout_add_msec(&sc->sc_awdl_to, 100);
-        else
+        } else if (r == EAGAIN && ++awdlTxRetries < 90) {
+            getController()->setProperty("ITLAWDLTxRetries", (unsigned long long)awdlTxRetries, 32);
+            timeout_add_msec(&sc->sc_awdl_to, 2000);
+        } else {
             awdlTxPending = 0;
+        }
         return;
     }
     if (sc->sc_awdl_done || (sc->sc_flags & IWM_FLAG_SHUTDOWN))
