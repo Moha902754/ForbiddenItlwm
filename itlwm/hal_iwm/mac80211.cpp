@@ -940,14 +940,36 @@ iwm_rx_frame(struct iwm_softc *sc, mbuf_t m, int chanidx,
         chanidx = ieee80211_chan2ieee(ic, ic->ic_ibss_chan);
     
     wh = mtod(m, struct ieee80211_frame *);
-    if (mbuf_len(m) >= 29) {
+    {
+        extern bool itlAWDLCopyAddress(uint8_t *);
+        static uint32_t awdlRxTotal, awdlRxAction, awdlRxToLis, awdlRxToLisAction, awdlRxLastPub;
         const uint8_t *ap = (const uint8_t *)mbuf_data(m);
-        if (ap[0] == (IEEE80211_FC0_TYPE_MGT | IEEE80211_FC0_SUBTYPE_ACTION) &&
+        const size_t al = mbuf_len(m);
+        uint8_t la[6];
+        bool event = false;
+        ++awdlRxTotal;
+        if (al >= 29 &&
+            ap[0] == (IEEE80211_FC0_TYPE_MGT | IEEE80211_FC0_SUBTYPE_ACTION) &&
             ap[24] == 127 && ap[25] == 0x00 && ap[26] == 0x17 &&
             ap[27] == 0xf2 && ap[28] == 8) {
-            static uint32_t awdlSeen;
-            if ((++awdlSeen % 50) == 1)
-                XYLog("AWDL-OBS: seen=%u chan=%d len=%u\n", awdlSeen, chanidx, (unsigned)mbuf_len(m));
+            ++awdlRxAction;
+            if (awdlRxAction <= 20)
+                event = true;
+        }
+        if (al >= 10 && itlAWDLCopyAddress(la) && memcmp(ap + 4, la, 6) == 0) {
+            ++awdlRxToLis;
+            if (al >= 24 && (ap[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_MGT &&
+                (ap[0] & IEEE80211_FC0_SUBTYPE_MASK) == IEEE80211_FC0_SUBTYPE_ACTION)
+                ++awdlRxToLisAction;
+            if (awdlRxToLis <= 50)
+                event = true;
+        }
+        if (event || awdlRxTotal - awdlRxLastPub >= 100) {
+            awdlRxLastPub = awdlRxTotal;
+            getController()->setProperty("ITLAWDLIwmRxTotal", (unsigned long long)awdlRxTotal, 32);
+            getController()->setProperty("ITLAWDLIwmRxAwdlAction", (unsigned long long)awdlRxAction, 32);
+            getController()->setProperty("ITLAWDLIwmRxToListener", (unsigned long long)awdlRxToLis, 32);
+            getController()->setProperty("ITLAWDLIwmRxToListenerAction", (unsigned long long)awdlRxToLisAction, 32);
         }
     }
     ni = ieee80211_find_rxnode(ic, wh);
@@ -5430,6 +5452,20 @@ iwm_awdl_probe_run(struct iwm_softc *sc)
         getController()->setProperty("ITLAWDLProbeStage", "id-clash");
         return;
     }
+    extern bool itlAWDLCopyAddress(uint8_t *);
+    uint8_t lisaddr[6];
+    static int awdlAddrTries;
+    if (!itlAWDLCopyAddress(lisaddr)) {
+        getController()->setProperty("ITLAWDLProbeStage", "no-awdl-addr");
+        if (++awdlAddrTries < 12)
+            timeout_add_msec(&sc->sc_awdl_to, 3000);
+        return;
+    }
+    {
+        char hs[24];
+        snprintf(hs, sizeof(hs), "%02x:%02x:%02x:%02x:%02x:%02x", lisaddr[0], lisaddr[1], lisaddr[2], lisaddr[3], lisaddr[4], lisaddr[5]);
+        getController()->setProperty("ITLAWDLProbeListenerAddr", (const char *)hs);
+    }
     sc->sc_awdl_done = 1;
 
     memset(&cmd, 0, sizeof(cmd));
@@ -5437,7 +5473,7 @@ iwm_awdl_probe_run(struct iwm_softc *sc)
     cmd.action = htole32(IWM_FW_CTXT_ACTION_ADD);
     cmd.mac_type = htole32(IWM_FW_MAC_TYPE_LISTENER);
     cmd.tsf_id = htole32(IWM_TSF_ID_B);
-    IEEE80211_ADDR_COPY(cmd.node_addr, ic->ic_myaddr);
+    IEEE80211_ADDR_COPY(cmd.node_addr, lisaddr);
     IEEE80211_ADDR_COPY(cmd.bssid_addr, etherbroadcastaddr);
     cmd.cck_rates = htole32(0x0f);
     cmd.ofdm_rates = htole32(0x15);

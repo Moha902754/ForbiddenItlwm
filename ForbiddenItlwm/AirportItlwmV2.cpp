@@ -1911,6 +1911,17 @@ IOReturn ItlAWDLInterface::initializeNetwork(IO80211Controller *controller,
 }
 #endif
 
+// awdl0's address as handed to createVirtualInterface; the iwm listener MAC uses it.
+static uint8_t gItlAwdlAddr[6];
+static volatile bool gItlAwdlAddrSet;
+bool itlAWDLCopyAddress(uint8_t *out)
+{
+    if (!gItlAwdlAddrSet)
+        return false;
+    memcpy(out, gItlAwdlAddr, 6);
+    return true;
+}
+
 IO80211VirtualInterface *AirportItlwm::createVirtualInterface(ether_addr *address, UInt role)
 {
 #if defined(ITL_AWDL_NATIVE)
@@ -1930,6 +1941,14 @@ IO80211VirtualInterface *AirportItlwm::createVirtualInterface(ether_addr *addres
         }
         if (itlAWDLFlag("-itlawdlnativeup"))
             interface->acceptNativeRequests();
+        {
+            const uint8_t *a = (const uint8_t *)address;
+            memcpy(gItlAwdlAddr, a, 6);
+            gItlAwdlAddrSet = true;
+            char hs[24];
+            snprintf(hs, sizeof(hs), "%02x:%02x:%02x:%02x:%02x:%02x", a[0], a[1], a[2], a[3], a[4], a[5]);
+            setProperty("ItlwmAWDLAddress", (const char *)hs);
+        }
         interface->setProperty("ItlwmAWDLInterfaceBuild", ITL_FORBIDDEN_BUILD);
         setProperty("ItlwmAWDLFactoryStage", "initialized");
         return interface;
