@@ -1922,6 +1922,12 @@ bool itlAWDLCopyAddress(uint8_t *out)
     return true;
 }
 
+void itlAWDLNoteAddress(const uint8_t *in)
+{
+    memcpy(gItlAwdlAddr, in, 6);
+    gItlAwdlAddrSet = true;
+}
+
 IO80211VirtualInterface *AirportItlwm::createVirtualInterface(ether_addr *address, UInt role)
 {
 #if defined(ITL_AWDL_NATIVE)

@@ -5479,6 +5479,13 @@ iwm_activate(struct iwm_softc *sc, int act)
 
 
 #include <pexpert/pexpert.h>
+/* Saved listener MAC command, so the address can be changed with MODIFY. */
+static struct iwm_mac_ctx_cmd awdlLisCmd;
+static int awdlLisCmdValid;
+static int awdlLisFails;
+static unsigned int awdlLisChanges;
+static uint64_t awdlLisLastTryUS;
+
 /* ---- AWDL listener probe, stage 1. Opt-in: boot-arg -itlawdliwmprobe. One shot per boot. ---- */
 void ItlIwm::
 iwm_awdl_timeout(void *arg)
@@ -5744,6 +5751,36 @@ iwm_awdl_tx_send(struct iwm_softc *sc)
         getController()->setProperty("ITLAWDLTxSrcMatchesListener",
             (unsigned long long)(itlAWDLCopyAddress(lis) && memcmp(fp + 10, lis, 6) == 0 ? 1 : 0), 32);
     }
+    {
+        extern void itlAWDLNoteAddress(const uint8_t *);
+        uint8_t srcaddr[6];
+        memcpy(srcaddr, (const uint8_t *)mbuf_data(packet) + 10, 6);
+        if (awdlLisCmdValid && awdlLisFails < 5 && memcmp(awdlLisCmd.node_addr, srcaddr, 6) != 0 &&
+            nowUS - awdlLisLastTryUS >= 1000000ULL) {
+            struct iwm_mac_ctx_cmd mc = awdlLisCmd;
+            const uint32_t gen = sc->sc_generation;
+            awdlLisLastTryUS = nowUS;
+            mc.action = htole32(IWM_FW_CTXT_ACTION_MODIFY);
+            IEEE80211_ADDR_COPY(mc.node_addr, srcaddr);
+            const int mr = iwm_send_cmd_pdu(sc, IWM_MAC_CONTEXT_CMD, 0, sizeof(mc), &mc);
+            XYLog("AWDL-PROBE: listener mac modify err=%d\n", mr);
+            getController()->setProperty("ITLAWDLListenerMacResult", (unsigned long long)(uint32_t)mr, 32);
+            if (mr == 0) {
+                char hs[24];
+                awdlLisCmd = mc;
+                itlAWDLNoteAddress(srcaddr);
+                snprintf(hs, sizeof(hs), "%02x:%02x:%02x:%02x:%02x:%02x", srcaddr[0], srcaddr[1], srcaddr[2], srcaddr[3], srcaddr[4], srcaddr[5]);
+                getController()->setProperty("ITLAWDLProbeListenerAddr", (const char *)hs);
+                getController()->setProperty("ITLAWDLListenerMacChanges", (unsigned long long)++awdlLisChanges, 32);
+            } else {
+                ++awdlLisFails;
+            }
+            if (sc->sc_generation != gen || (sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
+                mbuf_freem(packet);
+                return EAGAIN;
+            }
+        }
+    }
     struct ieee80211_node *node = ieee80211_ref_node(ic->ic_bss);
     awdlTxSendingFlag = 1;
     err = iwm_tx(sc, packet, node, EDCA_AC_BE);
@@ -5908,6 +5945,8 @@ iwm_awdl_probe_run(struct iwm_softc *sc)
         return;
     }
     getController()->setProperty("ITLAWDLProbeStage", "mac-added");
+    awdlLisCmd = cmd;
+    awdlLisCmdValid = 1;
 
     err = iwm_awdl_binding_two(sc, in);
     XYLog("AWDL-PROBE: binding modify (2 macs) err=%d\n", err);
