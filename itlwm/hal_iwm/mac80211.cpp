@@ -964,7 +964,28 @@ iwm_rx_frame(struct iwm_softc *sc, mbuf_t m, int chanidx,
             if (awdlRxToLis <= 50)
                 event = true;
         }
+        static uint32_t awdlRxMgmt, awdlRxForeignBeacon, awdlRxAnyAction, awdlRxVendorAction, awdlRxAwdlBss;
+        if (al >= 24 && (ap[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_MGT) {
+            static const uint8_t awdlBss[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+            const uint8_t sub = ap[0] & IEEE80211_FC0_SUBTYPE_MASK;
+            ++awdlRxMgmt;
+            if (sub == IEEE80211_FC0_SUBTYPE_BEACON && ic->ic_bss != NULL &&
+                memcmp(ap + 16, ic->ic_bss->ni_bssid, 6) != 0)
+                ++awdlRxForeignBeacon;
+            if (sub == IEEE80211_FC0_SUBTYPE_ACTION) {
+                ++awdlRxAnyAction;
+                if (al >= 25 && ap[24] == 127)
+                    ++awdlRxVendorAction;
+            }
+            if (memcmp(ap + 16, awdlBss, 6) == 0)
+                ++awdlRxAwdlBss;
+        }
         if (event || awdlRxTotal - awdlRxLastPub >= 100) {
+            getController()->setProperty("ITLAWDLIwmRxMgmt", (unsigned long long)awdlRxMgmt, 32);
+            getController()->setProperty("ITLAWDLIwmRxForeignBeacon", (unsigned long long)awdlRxForeignBeacon, 32);
+            getController()->setProperty("ITLAWDLIwmRxAnyAction", (unsigned long long)awdlRxAnyAction, 32);
+            getController()->setProperty("ITLAWDLIwmRxVendorAction", (unsigned long long)awdlRxVendorAction, 32);
+            getController()->setProperty("ITLAWDLIwmRxAwdlBss", (unsigned long long)awdlRxAwdlBss, 32);
             awdlRxLastPub = awdlRxTotal;
             getController()->setProperty("ITLAWDLIwmRxTotal", (unsigned long long)awdlRxTotal, 32);
             getController()->setProperty("ITLAWDLIwmRxAwdlAction", (unsigned long long)awdlRxAction, 32);
