@@ -5593,7 +5593,13 @@ iwm_awdl_tx_setup(struct iwm_softc *sc, struct iwm_node *in)
     cmd.sta_id = IWM_MONITOR_STA_ID;
     if (stype)
         cmd.station_type = IWM_STA_GENERAL_PURPOSE;
-    cmd.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(1, 0));
+    {
+        uint32_t mac0 = 0;
+        const bool onBss = PE_parse_boot_argn("-itlawdliwmtxmac0", &mac0, sizeof(mac0));
+        cmd.mac_id_n_color = onBss ? htole32(IWM_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color))
+                                   : htole32(IWM_FW_CMD_ID_AND_COLOR(1, 0));
+        getController()->setProperty("ITLAWDLTxStaMac", (unsigned long long)(onBss ? in->in_id : 1), 32);
+    }
     IEEE80211_ADDR_COPY(&cmd.addr, etheranyaddr);
     cmd.tfd_queue_msk = htole32(1 << qid);
     cmd.tid_disable_tx = htole16(0xffff);
@@ -5644,7 +5650,19 @@ iwm_awdl_tx_diag(struct iwm_softc *sc)
     if (iwm_nic_lock(sc)) {
         const uint32_t rd = iwm_read_prph(sc, IWM_SCD_QUEUE_RDPTR(qid));
         const uint32_t st = iwm_read_prph(sc, IWM_SCD_QUEUE_STATUS_BITS(qid));
+        const int bq = IWM_DQA_MIN_MGMT_QUEUE + EDCA_AC_BE;
+        const uint32_t en = iwm_read_prph(sc, IWM_SCD_EN_CTRL);
+        const uint32_t act = iwm_read_prph(sc, IWM_SCD_ACTIVE);
+        const uint32_t fact = iwm_read_prph(sc, IWM_SCD_TXFACT);
+        const uint32_t brd = iwm_read_prph(sc, IWM_SCD_QUEUE_RDPTR(bq));
+        const uint32_t bst = iwm_read_prph(sc, IWM_SCD_QUEUE_STATUS_BITS(bq));
         iwm_nic_unlock(sc);
+        getController()->setProperty("ITLAWDLTxDiagEnCtrl", (unsigned long long)en, 32);
+        getController()->setProperty("ITLAWDLTxDiagScdActive", (unsigned long long)act, 32);
+        getController()->setProperty("ITLAWDLTxDiagTxFact", (unsigned long long)fact, 32);
+        getController()->setProperty("ITLAWDLTxDiagBssRdPtr", (unsigned long long)brd, 32);
+        getController()->setProperty("ITLAWDLTxDiagBssStatus", (unsigned long long)bst, 32);
+        getController()->setProperty("ITLAWDLTxDiagBssCur", (unsigned long long)sc->txq[bq].cur, 32);
         getController()->setProperty("ITLAWDLTxDiagSchedRdPtr", (unsigned long long)rd, 32);
         getController()->setProperty("ITLAWDLTxDiagSchedStatus", (unsigned long long)st, 32);
     } else {
@@ -5805,6 +5823,22 @@ iwm_awdl_probe_run(struct iwm_softc *sc)
             cmd.cck_rates = htole32(IEEE80211_IS_CHAN_2GHZ(in->in_phyctxt->channel) ? 0x0f : 0);
             getController()->setProperty("ITLAWDLProbeFilter", (unsigned long long)IWM_MAC_FILTER_ACCEPT_GRP, 32);
             getController()->setProperty("ITLAWDLProbeBssMode", 1ULL, 32);
+        }
+    }
+    /* ---- AWDL stage 3b4: a MAC that transmits needs an EDCA table naming its TX FIFOs. Without it
+     * ac[] stays zero (fifos_mask = 0). Copy the table the BSS MAC uses. Only with -itlawdliwmtx. ---- */
+    {
+        uint32_t txflag = 0;
+        if (PE_parse_boot_argn("-itlawdliwmtx", &txflag, sizeof(txflag))) {
+            struct iwm_mac_ctx_cmd tmpl;
+            memset(&tmpl, 0, sizeof(tmpl));
+            iwm_mac_ctxt_cmd_common(sc, in, &tmpl, IWM_FW_CTXT_ACTION_ADD);
+            memcpy(cmd.ac, tmpl.ac, sizeof(cmd.ac));
+            cmd.qos_flags = tmpl.qos_flags & htole32(IWM_MAC_QOS_FLG_UPDATE_EDCA);
+            uint32_t fifos = 0;
+            for (int i = 0; i < EDCA_NUM_AC; i++)
+                fifos |= cmd.ac[i].fifos_mask;
+            getController()->setProperty("ITLAWDLTxMacFifos", (unsigned long long)fifos, 32);
         }
     }
     err = iwm_send_cmd_pdu(sc, IWM_MAC_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
