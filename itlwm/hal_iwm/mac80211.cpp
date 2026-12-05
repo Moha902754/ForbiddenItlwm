@@ -993,6 +993,58 @@ iwm_rx_frame(struct iwm_softc *sc, mbuf_t m, int chanidx,
             getController()->setProperty("ITLAWDLIwmRxToListenerAction", (unsigned long long)awdlRxToLisAction, 32);
         }
     }
+    {
+        static int awdlHandMode = -1;
+        if (awdlHandMode < 0) {
+            uint32_t flag = 0;
+            awdlHandMode = PE_parse_boot_argn("-itlawdliwmrx", &flag, sizeof(flag)) ? 1 : 0;
+            if (awdlHandMode) {
+#if defined(ITL_AWDL_NATIVE)
+                getController()->setProperty("ITLAWDLHandCompiled", 1ULL, 32);
+#else
+                getController()->setProperty("ITLAWDLHandCompiled", 0ULL, 32);
+#endif
+            }
+        }
+#if defined(ITL_AWDL_NATIVE)
+        extern IOReturn itlAWDLReceiveAction(IOEthernetController *, mbuf_t, size_t, uint32_t, int32_t);
+        static const uint8_t handBss[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+        const uint8_t *fp = (const uint8_t *)mbuf_data(m);
+        const size_t first = mbuf_len(m), total = mbuf_pkthdr_len(m);
+        if (awdlHandMode == 1 && sc->sc_awdl_done && first >= 29 &&
+            fp[0] == (IEEE80211_FC0_TYPE_MGT | IEEE80211_FC0_SUBTYPE_ACTION) &&
+            memcmp(fp + 16, handBss, 6) == 0 &&
+            fp[24] == 127 && fp[25] == 0x00 && fp[26] == 0x17 && fp[27] == 0xf2 && fp[28] == 8) {
+            static uint32_t handOk, handRefused, handNoBuf;
+            const int32_t dbm = (int32_t)rxi->rxi_rssi + IWM_MIN_DBM;
+            IOReturn r = kIOReturnNoMemory;
+            mbuf_t copy = NULL;
+            if (!mbuf_getpacket(MBUF_DONTWAIT, &copy) && copy && mbuf_maxlen(copy) >= total + 4 &&
+                !mbuf_copydata(m, 0, total, mbuf_data(copy))) {
+                memset((uint8_t *)mbuf_data(copy) + total, 0, 4);
+                mbuf_setlen(copy, total + 4);
+                mbuf_pkthdr_setlen(copy, total + 4);
+                r = itlAWDLReceiveAction(getController(), copy, total, (uint32_t)chanidx, dbm);
+                if (r == kIOReturnSuccess)
+                    ++handOk;
+                else
+                    ++handRefused;
+            } else
+                ++handNoBuf;
+            if (copy)
+                mbuf_freem(copy);
+            const uint32_t n = handOk + handRefused + handNoBuf;
+            if (n <= 20 || n % 10 == 0) {
+                getController()->setProperty("ITLAWDLHandOk", (unsigned long long)handOk, 32);
+                getController()->setProperty("ITLAWDLHandRefused", (unsigned long long)handRefused, 32);
+                getController()->setProperty("ITLAWDLHandNoBuf", (unsigned long long)handNoBuf, 32);
+                getController()->setProperty("ITLAWDLHandLast", (unsigned long long)(uint32_t)r, 32);
+                getController()->setProperty("ITLAWDLHandRssiNeg", (unsigned long long)(uint32_t)(-dbm), 32);
+                getController()->setProperty("ITLAWDLHandChannel", (unsigned long long)(uint32_t)chanidx, 32);
+            }
+        }
+#endif
+    }
     ni = ieee80211_find_rxnode(ic, wh);
     if ((rxi->rxi_flags & IEEE80211_RXI_HWDEC) &&
         iwm_ccmp_decap(sc, m, ni, rxi) != 0) {
