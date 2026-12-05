@@ -1599,7 +1599,7 @@ iwm_clear_oactive(struct iwm_softc *sc, struct iwm_tx_ring *ring)
                        TX_RES_RATE_TABLE_COLOR_POS)
 
 /* ---- AWDL stage 3b state, shared by iwm_rx_tx_cmd, iwm_tx_fill_cmd, iwm_tx and the send step ---- */
-static int awdlTxSendingFlag, awdlTxStaReady, awdlTxPending;
+static int awdlTxSendingFlag, awdlTxStaReady, awdlTxPending, awdlTxDiagDue;
 static uint32_t awdlTxSent, awdlTxDone, awdlTxDoneStatus, awdlTxDoneRate, awdlTxDoneFail, awdlTxDoneMedia;
 
 void ItlIwm::
@@ -1621,6 +1621,14 @@ iwm_rx_tx_cmd(struct iwm_softc *sc, struct iwm_rx_packet *pkt,
     bus_dmamap_sync(sc->sc_dmat, data->map, 0, IWM_RBUF_SIZE,
                     BUS_DMASYNC_POSTREAD);
     
+    if (qid == IWM_DQA_INJECT_MONITOR_QUEUE && sizeof(*tx_resp) <= len) {
+        static uint32_t awdlRawQ2;
+        ++awdlRawQ2;
+        getController()->setProperty("ITLAWDLTxRespQ2Raw", (unsigned long long)awdlRawQ2, 32);
+        getController()->setProperty("ITLAWDLTxRespQ2Len", (unsigned long long)len, 32);
+        getController()->setProperty("ITLAWDLTxRespQ2Frames", (unsigned long long)tx_resp->frame_count, 32);
+        getController()->setProperty("ITLAWDLTxRespQ2Idx", (unsigned long long)idx, 32);
+    }
     /* Sanity checks. */
     if (sizeof(*tx_resp) > len)
         return;
@@ -5623,6 +5631,27 @@ iwm_awdl_tx_setup(struct iwm_softc *sc, struct iwm_node *in)
     return 0;
 }
 
+/* ---- AWDL stage 3b diagnostics: where did the frames on the listener queue get to? ---- */
+void ItlIwm::
+iwm_awdl_tx_diag(struct iwm_softc *sc)
+{
+    const int qid = IWM_DQA_INJECT_MONITOR_QUEUE;
+    struct iwm_tx_ring *ring = &sc->txq[qid];
+    getController()->setProperty("ITLAWDLTxDiagCur", (unsigned long long)ring->cur, 32);
+    getController()->setProperty("ITLAWDLTxDiagTail", (unsigned long long)ring->tail, 32);
+    getController()->setProperty("ITLAWDLTxDiagQueued", (unsigned long long)ring->queued, 32);
+    getController()->setProperty("ITLAWDLTxDiagDone", (unsigned long long)awdlTxDone, 32);
+    if (iwm_nic_lock(sc)) {
+        const uint32_t rd = iwm_read_prph(sc, IWM_SCD_QUEUE_RDPTR(qid));
+        const uint32_t st = iwm_read_prph(sc, IWM_SCD_QUEUE_STATUS_BITS(qid));
+        iwm_nic_unlock(sc);
+        getController()->setProperty("ITLAWDLTxDiagSchedRdPtr", (unsigned long long)rd, 32);
+        getController()->setProperty("ITLAWDLTxDiagSchedStatus", (unsigned long long)st, 32);
+    } else {
+        getController()->setProperty("ITLAWDLTxDiagSchedRdPtr", "nic-lock-failed");
+    }
+}
+
 /* ---- AWDL stage 3b: build one sync frame with macOS's AWDL code and send it on the listener queue. ---- */
 int ItlIwm::
 iwm_awdl_tx_send(struct iwm_softc *sc)
@@ -5712,7 +5741,15 @@ iwm_awdl_probe_run(struct iwm_softc *sc)
             timeout_add_msec(&sc->sc_awdl_to, 2000);
         } else {
             awdlTxPending = 0;
+            awdlTxDiagDue = 2;
+            timeout_add_msec(&sc->sc_awdl_to, 3000);
         }
+        return;
+    }
+    if (awdlTxDiagDue > 0) {
+        iwm_awdl_tx_diag(sc);
+        if (--awdlTxDiagDue > 0)
+            timeout_add_msec(&sc->sc_awdl_to, 7000);
         return;
     }
     if (sc->sc_awdl_done || (sc->sc_flags & IWM_FLAG_SHUTDOWN))

@@ -390,6 +390,7 @@ public:
     int    iwm_awdl_binding_two(struct iwm_softc *, struct iwm_node *);
     int    iwm_awdl_tx_setup(struct iwm_softc *, struct iwm_node *);
     int    iwm_awdl_tx_send(struct iwm_softc *);
+    void    iwm_awdl_tx_diag(struct iwm_softc *);
     int    iwm_media_change(struct _ifnet *);
     static void    iwm_newstate_task(void *);
     static int    iwm_newstate(struct ieee80211com *, enum ieee80211_state, int);
