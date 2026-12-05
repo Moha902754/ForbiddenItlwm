@@ -5506,6 +5506,91 @@ iwm_awdl_binding_two(struct iwm_softc *sc, struct iwm_node *in)
     return err;
 }
 
+/* ---- AWDL listener TX, stage 3a. Opt-in: boot-arg -itlawdliwmtx. One try per boot. Sends nothing.
+ * Gives the listener MAC (id 1) a station and its own queue, as the ItlIwx listener does. ---- */
+int ItlIwm::
+iwm_awdl_tx_setup(struct iwm_softc *sc, struct iwm_node *in)
+{
+    static int tried;
+    uint32_t flag = 0;
+    struct iwm_add_sta_cmd cmd;
+    uint32_t status = IWM_ADD_STA_SUCCESS;
+    size_t cmdsize;
+    int err, qid;
+
+    if (tried || !PE_parse_boot_argn("-itlawdliwmtx", &flag, sizeof(flag)))
+        return 0;
+    tried = 1;
+
+    const bool dqa = isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_DQA_SUPPORT);
+    const bool stype = isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_STA_TYPE);
+    getController()->setProperty("ITLAWDLTxDqa", dqa ? 1ULL : 0ULL, 32);
+    getController()->setProperty("ITLAWDLTxStaType", stype ? 1ULL : 0ULL, 32);
+
+    if (!dqa) {
+        /* No spare queue is known for firmware without DQA: stop and report. */
+        getController()->setProperty("ITLAWDLTxStage", "no-dqa");
+        return ENOTSUP;
+    }
+    if (sc->sc_flags & IWM_FLAG_SHUTDOWN) {
+        getController()->setProperty("ITLAWDLTxStage", "shutdown");
+        return ECANCELED;
+    }
+    qid = IWM_DQA_INJECT_MONITOR_QUEUE;
+    getController()->setProperty("ITLAWDLTxQueue", (unsigned long long)qid, 32);
+    if (sc->txq[qid].desc == NULL) {
+        getController()->setProperty("ITLAWDLTxStage", "no-ring");
+        return ENOMEM;
+    }
+    if (sc->agg_queue_mask & (1 << qid)) {
+        getController()->setProperty("ITLAWDLTxStage", "queue-busy");
+        return EBUSY;
+    }
+
+    /* Queue first, then the station that owns it, as iwm_add_aux_sta does. */
+    if (!iwm_nic_lock(sc)) {
+        getController()->setProperty("ITLAWDLTxStage", "nic-lock");
+        return EBUSY;
+    }
+    err = iwm_enable_txq(sc, IWM_MONITOR_STA_ID, qid, iwm_ac_to_tx_fifo[EDCA_AC_BE], 0,
+                         IWM_MAX_TID_COUNT, 0);
+    iwm_nic_unlock(sc);
+    getController()->setProperty("ITLAWDLTxQueueResult", (unsigned long long)(uint32_t)err, 32);
+    XYLog("AWDL-TX: enable listener queue %d err=%d\n", qid, err);
+    if (err) {
+        getController()->setProperty("ITLAWDLTxStage", "queue-refused");
+        return err;
+    }
+    getController()->setProperty("ITLAWDLTxStage", "queue-enabled");
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.sta_id = IWM_MONITOR_STA_ID;
+    if (stype)
+        cmd.station_type = IWM_STA_GENERAL_PURPOSE;
+    cmd.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(1, 0));
+    IEEE80211_ADDR_COPY(&cmd.addr, etheranyaddr);
+    cmd.tfd_queue_msk = htole32(1 << qid);
+    cmd.tid_disable_tx = htole16(0xffff);
+    cmd.station_flags = htole32(IWM_STA_FLG_FAT_EN_20MHZ | IWM_STA_FLG_MIMO_EN_SISO);
+    cmd.station_flags_msk = htole32(IWM_STA_FLG_FAT_EN_MSK | IWM_STA_FLG_MIMO_EN_MSK);
+    if (stype)
+        cmdsize = sizeof(cmd);
+    else
+        cmdsize = sizeof(struct iwm_add_sta_cmd_v7);
+    err = iwm_send_cmd_pdu_status(sc, IWM_ADD_STA, cmdsize, &cmd, &status);
+    getController()->setProperty("ITLAWDLTxStaResult",
+        (unsigned long long)((uint32_t)err | (status << 8)), 32);
+    XYLog("AWDL-TX: add listener station err=%d status=0x%x\n", err, status);
+    if (!err && (status & IWM_ADD_STA_STATUS_MASK) != IWM_ADD_STA_SUCCESS)
+        err = EIO;
+    if (err) {
+        getController()->setProperty("ITLAWDLTxStage", "sta-refused");
+        return err;
+    }
+    getController()->setProperty("ITLAWDLTxStage", "sta-added");
+    return 0;
+}
+
 void ItlIwm::
 iwm_awdl_probe_run(struct iwm_softc *sc)
 {
@@ -5582,4 +5667,6 @@ iwm_awdl_probe_run(struct iwm_softc *sc)
     XYLog("AWDL-PROBE: binding modify (2 macs) err=%d\n", err);
     getController()->setProperty("ITLAWDLProbeBindResult", (unsigned long long)(uint32_t)err, 32);
     getController()->setProperty("ITLAWDLProbeStage", err ? "bind-refused" : "bound-two-macs");
+    if (!err)
+        (void)iwm_awdl_tx_setup(sc, in);
 }
