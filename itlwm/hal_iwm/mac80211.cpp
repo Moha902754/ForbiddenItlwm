@@ -5498,7 +5498,14 @@ iwm_awdl_probe_run(struct iwm_softc *sc)
     IEEE80211_ADDR_COPY(cmd.bssid_addr, etherbroadcastaddr);
     cmd.cck_rates = htole32(0x0f);
     cmd.ofdm_rates = htole32(0x15);
-    cmd.filter_flags = htole32(IWM_MAC_FILTER_IN_CONTROL_AND_MGMT);
+    {
+        uint32_t filter = IWM_MAC_FILTER_IN_CONTROL_AND_MGMT, wide = 0;
+        if (PE_parse_boot_argn("-itlawdliwmwide", &wide, sizeof(wide)))
+            filter |= IWM_MAC_FILTER_IN_PROMISC | IWM_MAC_FILTER_IN_BEACON |
+                      IWM_MAC_FILTER_IN_PROBE_REQUEST | IWM_MAC_FILTER_ACCEPT_GRP;
+        cmd.filter_flags = htole32(filter);
+        getController()->setProperty("ITLAWDLProbeFilter", (unsigned long long)filter, 32);
+    }
     err = iwm_send_cmd_pdu(sc, IWM_MAC_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
     XYLog("AWDL-PROBE: listener mac add err=%d\n", err);
     getController()->setProperty("ITLAWDLProbeMacResult", (unsigned long long)(uint32_t)err, 32);
