@@ -1,0 +1,25 @@
+name: Build ForbiddenItlwm (Sequoia test)
+on:
+  workflow_dispatch:
+  push:
+    branches: ['iwm-awdl-**']
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: MacKernelSDK
+        run: test -d MacKernelSDK/Headers || git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git MacKernelSDK
+      - name: Build
+        run: python3 tools/build.py --target sequoia --out build -j 4
+      - name: Locate and zip
+        run: |
+          ls -R build | head -40
+          K=$(find build -maxdepth 2 -name 'ForbiddenItlwm.kext' | head -1)
+          ditto -c -k --keepParent "$K" ForbiddenItlwm-sequoia-test.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ForbiddenItlwm-sequoia-test
+          path: ForbiddenItlwm-sequoia-test.zip
