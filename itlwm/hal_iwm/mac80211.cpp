@@ -940,6 +940,16 @@ iwm_rx_frame(struct iwm_softc *sc, mbuf_t m, int chanidx,
         chanidx = ieee80211_chan2ieee(ic, ic->ic_ibss_chan);
     
     wh = mtod(m, struct ieee80211_frame *);
+    if (mbuf_len(m) >= 29) {
+        const uint8_t *ap = (const uint8_t *)mbuf_data(m);
+        if (ap[0] == (IEEE80211_FC0_TYPE_MGT | IEEE80211_FC0_SUBTYPE_ACTION) &&
+            ap[24] == 127 && ap[25] == 0x00 && ap[26] == 0x17 &&
+            ap[27] == 0xf2 && ap[28] == 8) {
+            static uint32_t awdlSeen;
+            if ((++awdlSeen % 50) == 1)
+                XYLog("AWDL-OBS: seen=%u chan=%d len=%u\n", awdlSeen, chanidx, (unsigned)mbuf_len(m));
+        }
+    }
     ni = ieee80211_find_rxnode(ic, wh);
     if ((rxi->rxi_flags & IEEE80211_RXI_HWDEC) &&
         iwm_ccmp_decap(sc, m, ni, rxi) != 0) {
